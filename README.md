@@ -11,7 +11,7 @@ These crates link rusty_v8 against a V8 built with the coroutine-local patch fro
 | Crate                                     | What                                                                                                                               |
 | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | 🧵 [`v8-coroutine`](v8-coroutine)         | `Coroutine`, `CoroutineStack`, `suspend`, `park`, `init`: coroutines on a shared isolate, plus the patch's per-variable test suite |
-| 🧬 [`v8-coroutine-sys`](v8-coroutine-sys) | rusty_v8 re-exported with its one exact pin, and bindings to the patch's exports (`coroutine_local`, `object_shape`, `trace`)      |
+| 🧬 [`v8-coroutine-sys`](v8-coroutine-sys) | rusty_v8 (the fork's Rust crate at one release tag) re-exported, and bindings to the patch's exports (`coroutine_local`, `object_shape`, `trace`)      |
 
 ## 🚀 Using them
 
