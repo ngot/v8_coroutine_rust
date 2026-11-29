@@ -39,6 +39,7 @@ Released targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarc
 
 | This repo | rusty_v8  | V8 release             | Patch version |
 | --------- | --------- | ---------------------- | ------------- |
+| `v0.3.4`  | `152.2.0` | `v152.2.0-coroutine.4` | 14            |
 | `v0.3.3`  | `152.2.0` | `v152.2.0-coroutine.3` | 14            |
 | `v0.3.2`  | `152.2.0` | `v152.2.0-coroutine.2` | 13            |
 | `v0.3.1`  | `152.2.0` | `v152.2.0-coroutine.1` | 13            |
