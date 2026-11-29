@@ -20,15 +20,15 @@ Depend on a release tag of this repository, and name the matching V8 release in 
 ```toml
 # Cargo.toml
 [dependencies]
-v8 = { package = "v8-coroutine-sys", git = "https://github.com/ngot/v8_coroutine_rust", tag = "v0.3.1" }
-v8-coroutine = { git = "https://github.com/ngot/v8_coroutine_rust", tag = "v0.3.1" }
+v8 = { package = "v8-coroutine-sys", git = "https://github.com/ngot/v8_coroutine_rust", tag = "v0.3.2" }
+v8-coroutine = { git = "https://github.com/ngot/v8_coroutine_rust", tag = "v0.3.2" }
 ```
 
 ```toml
 # .cargo/config.toml
 [env]
 RUSTY_V8_MIRROR = "https://github.com/ngot/rusty_v8/releases/download"
-RUSTY_V8_MIRROR_TAG = "v152.2.0-coroutine.1"
+RUSTY_V8_MIRROR_TAG = "v152.2.0-coroutine.2"
 ```
 
 rusty_v8's build script then downloads the patched archive for your target on the first build.
@@ -39,6 +39,7 @@ Released targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarc
 
 | This repo | rusty_v8  | V8 release             | Patch version |
 | --------- | --------- | ---------------------- | ------------- |
+| `v0.3.2`  | `152.2.0` | `v152.2.0-coroutine.2` | 13            |
 | `v0.3.1`  | `152.2.0` | `v152.2.0-coroutine.1` | 13            |
 
 A patch change is released from the fork first, then this repository bumps `RUSTY_V8_MIRROR_TAG` and `PATCH_VERSION` together and tags a new version.

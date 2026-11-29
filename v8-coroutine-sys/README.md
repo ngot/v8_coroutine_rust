@@ -21,7 +21,7 @@ rusty_v8's build script downloads the archive and its binding itself once two va
 
 ```toml
 RUSTY_V8_MIRROR = "https://github.com/ngot/rusty_v8/releases/download"
-RUSTY_V8_MIRROR_TAG = "v152.2.0-coroutine.1"
+RUSTY_V8_MIRROR_TAG = "v152.2.0-coroutine.2"
 ```
 
 | Rule                                                                   | Why                                                                                                                                                                                   |
