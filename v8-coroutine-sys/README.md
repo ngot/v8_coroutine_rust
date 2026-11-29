@@ -11,7 +11,7 @@ Linking it against a stock `v8` archive fails at link time (missing `v8_coroutin
 
 | Path         | What                                                                                                                                                                                                                                                 |
 | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Cargo.toml` | The only exact pin of the `rusty_v8` dependency: `rusty_v8 = { package = "v8", version = "=X.Y.Z" }`                                                                                                                                                 |
+| `Cargo.toml` | The only pin of the `rusty_v8` dependency: the fork's Rust crate at the git tag `v<X.Y.Z>-coroutine.<n>-crate`, a commit on the release tag with the submodule links removed so Cargo does not check out V8; the archive's own callbacks (`binding.cc`) and the crate must come from the same release                                                                                                                                                 |
 | `lib.rs`     | `pub use rusty_v8::*`, plus `coroutine_local` (the thread-state exports and `PATCH_VERSION`), `object_shape` (reusable fast-property layouts) and `trace` (V8's own trace events through libplatform's controller, with the legacy macros mapped on) |
 | `tests/`     | Layer 1, `abi.rs`: the linked archive carries this patch version; the object shape, microtask, eval cache and script cache behaviour the patch adds                                                                                                  |
 
@@ -21,7 +21,7 @@ rusty_v8's build script downloads the archive and its binding itself once two va
 
 ```toml
 RUSTY_V8_MIRROR = "https://github.com/ngot/rusty_v8/releases/download"
-RUSTY_V8_MIRROR_TAG = "v152.2.0-coroutine.1"
+RUSTY_V8_MIRROR_TAG = "v152.2.0-coroutine.2"
 ```
 
 | Rule                                                                   | Why                                                                                                                                                                                   |
