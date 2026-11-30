@@ -42,3 +42,9 @@ fn thousand_coroutines_in_seeded_random_order() {
     init();
     s::thousand_coroutines_in_seeded_random_order();
 }
+
+#[test]
+fn async_stack_survives_a_switch_in_a_microtask() {
+    init();
+    s::async_stack_survives_a_switch_in_a_microtask();
+}

@@ -115,7 +115,8 @@ pub fn run<'s>(scope: &mut v8::PinScope<'s, '_>, src: &str) -> Option<v8::Local<
 
 /// Starts a coroutine: runs it to its first suspend. Panics if it finishes instead.
 pub fn start(f: &mut Coroutine<String, Result<String, String>>) {
-    assert!(f.resume(String::new()).is_none(), "coroutine finished before suspending");
+    let r = f.resume(String::new());
+    assert!(r.is_none(), "coroutine finished before suspending: {r:?}");
 }
 
 /// Resumes a coroutine that must finish now, and returns its result.
