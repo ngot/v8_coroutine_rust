@@ -11,6 +11,7 @@ pub const ALL: &[(&str, fn())] = &[
     ("stack_overflow_is_contained", stack_overflow_is_contained),
     ("gc_while_coroutines_are_suspended", gc_while_coroutines_are_suspended),
     ("thousand_coroutines_in_seeded_random_order", thousand_coroutines_in_seeded_random_order),
+    ("async_stack_survives_a_switch_in_a_microtask", async_stack_survives_a_switch_in_a_microtask),
 ];
 
 /// A suspends, B suspends, A resumes and finishes first.
@@ -138,4 +139,46 @@ pub fn thousand_coroutines_in_seeded_random_order() {
             }
         }
     }
+}
+
+/// Two coroutines each suspend inside an `await` continuation (a microtask), then resume in
+/// the order that leaves the other's job as the last one V8 started. An error created after
+/// resume must name its own async caller, not the other coroutine's and not none.
+/// Each job runs the way a shared-isolate host runs one: moved out of the isolate's queue onto
+/// a queue of its own, then drained on the coroutine, because one queue cannot be drained twice.
+pub fn async_stack_survives_a_switch_in_a_microtask() {
+    use v8::coroutine_local::{isolate_ptr, queue_ptr, v8_coroutine_microtask_take};
+    let js = Js::new();
+    js.isolate.lock().set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+    let body = |tag: &'static str| {
+        let src = format!(
+            "async function inner_{tag}() {{ await null; suspend(); globalThis.res_{tag} = new Error().stack; }}\n\
+             async function outer_{tag}() {{ await inner_{tag}(); }}\n\
+             outer_{tag}();"
+        );
+        js.coroutine_with(move |scope| {
+            run(scope, &src)?;
+            let raw = isolate_ptr(scope);
+            let queue = v8::MicrotaskQueue::new(scope, v8::MicrotasksPolicy::Explicit);
+            let mut owner = 0;
+            // SAFETY: `raw` is this isolate and `queue` outlives the call.
+            assert_eq!(unsafe { v8_coroutine_microtask_take(raw, queue_ptr(&queue), &mut owner) }, 1);
+            queue.perform_checkpoint(scope);
+            run(scope, &format!("globalThis.res_{tag}"))
+        })
+    };
+    let (mut a, mut b) = (body("A"), body("B"));
+    start(&mut a);
+    start(&mut b);
+    // Full GCs while both jobs are suspended must keep each one's saved job alive.
+    let mut gc = js.coroutine(
+        "for (let i = 0; i < 5; i++) { gc(); Array.from({ length: 50000 }, (_, i) => ({ i })) } 'collected'",
+    );
+    assert_eq!(gc.resume(String::new()), Some(Ok("collected".into())));
+    let ra = finish(&mut a, "").expect("A");
+    let rb = finish(&mut b, "").expect("B");
+    assert!(ra.contains("at async outer_A"), "A lost its async frame: {ra}");
+    assert!(!ra.contains("outer_B"), "A named B's frame: {ra}");
+    assert!(rb.contains("at async outer_B"), "B lost its async frame: {rb}");
+    assert!(!rb.contains("outer_A"), "B named A's frame: {rb}");
 }
