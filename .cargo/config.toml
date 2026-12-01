@@ -1,3 +1,8 @@
+[net]
+# Let `git` fetch and check out the rusty_v8 dependency: its `third_party/rust`
+# submodule exceeds the Windows path limit when cargo's libgit2 checks it out.
+git-fetch-with-cli = true
+
 [env]
 # v8-coroutine-sys links a V8 carrying the coroutine-local patch; stock prebuilt
 # archives fail to link (missing v8_coroutine_*). The v8 crate's build script

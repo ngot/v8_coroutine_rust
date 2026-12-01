@@ -27,6 +27,9 @@ jobs:
           - { os: windows-2022, target: x86_64-pc-windows-msvc }
     steps:
       - uses: actions/checkout@v4
+      - name: Enable Windows long paths
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: git config --global core.longpaths true
       - name: Install the toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: actions/cache@v4
