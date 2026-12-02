@@ -642,7 +642,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "v8"
 version = "152.2.0"
-source = "git+https://github.com/ngot/rusty_v8?tag=v152.2.0-coroutine.10-crate#6f68c79ddb94137cb5da8e65859010eaa34c48aa"
+source = "git+https://github.com/ngot/rusty_v8?tag=v152.2.0-coroutine.11-crate#810451e6338193238149db56e9d156f690f00276"
 dependencies = [
  "bindgen",
  "bitflags",
