@@ -75,14 +75,14 @@ fn an_object_owner_comes_back_as_a_value() {
     scope.set_continuation_preserved_embedder_data(v8::undefined(scope).into());
     run(scope, "Promise.resolve().then(() => log.push('plain'))");
 
-    // The patch's own Smi report reads an object as no owner: nothing routes by it.
+    // A plain object names no owner.
     assert_eq!(unsafe { v8_coroutine_microtask_peek(raw) }, 0);
     let data = microtask_data(scope, None).unwrap();
     assert!(data.strict_equals(frame));
 
     let queue = v8::MicrotaskQueue::new(scope, v8::MicrotasksPolicy::Explicit);
     let mut owner = -1;
-    assert_eq!(unsafe { v8_coroutine_microtask_take(raw, queue_ptr(&queue), &mut owner) }, 1);
+    assert_eq!(unsafe { v8_coroutine_microtask_take(raw, queue_ptr(&queue), &mut owner) }, 2);
     assert_eq!(owner, 0);
     assert!(microtask_data(scope, Some(&queue)).unwrap().strict_equals(frame));
     queue.perform_checkpoint(scope);
@@ -93,4 +93,41 @@ fn an_object_owner_comes_back_as_a_value() {
     assert_eq!(unsafe { v8_coroutine_microtask_take(raw, queue_ptr(&queue), &mut owner) }, 1);
     queue.perform_checkpoint(scope);
     assert_eq!(run(scope, "log.join()").to_rust_string_lossy(scope), "object,plain");
+}
+
+/// An object with embedder fields names the job's owner in field 0, so `peek` and `take` route by
+/// it, and `microtask_data` still returns the object with whatever else it holds in field 1.
+#[test]
+fn a_carrier_routes_by_its_base_field() {
+    init();
+    let isolate = &mut v8::Isolate::new(Default::default());
+    isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+    let raw = isolate_ptr(isolate);
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+    run(scope, "globalThis.log = []");
+    let template = v8::ObjectTemplate::new(scope);
+    template.set_internal_field_count(2);
+    let carrier = template.new_instance(scope).unwrap();
+    let base = v8::Integer::new(scope, 41);
+    let frame = v8::Object::new(scope);
+    assert!(carrier.set_internal_field(0, base.into()));
+    assert!(carrier.set_internal_field(1, frame.into()));
+    // Set from a persistent handle, as an embedder does with no scope at hand.
+    let held = v8::Global::new(scope, carrier);
+    unsafe { v8_coroutine_microtask_owner_slot(raw, global_slot(&held)) };
+    run(scope, "Promise.resolve().then(() => log.push('carried'))");
+    unsafe { v8_coroutine_microtask_owner(raw, 0) };
+
+    assert_eq!(unsafe { v8_coroutine_microtask_peek(raw) }, 41);
+    assert!(microtask_data(scope, None).unwrap().strict_equals(carrier.into()));
+    let queue = v8::MicrotaskQueue::new(scope, v8::MicrotasksPolicy::Explicit);
+    let mut owner = -1;
+    // 2: the job's data is an object.
+    assert_eq!(unsafe { v8_coroutine_microtask_take(raw, queue_ptr(&queue), &mut owner) }, 2);
+    assert_eq!(owner, 41);
+    assert!(microtask_data(scope, Some(&queue)).unwrap().strict_equals(carrier.into()));
+    queue.perform_checkpoint(scope);
+    assert_eq!(run(scope, "log.join()").to_rust_string_lossy(scope), "carried");
 }
