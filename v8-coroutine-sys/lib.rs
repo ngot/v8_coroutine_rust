@@ -9,7 +9,7 @@ pub mod coroutine_local {
     use std::ffi::{c_int, c_void};
 
     /// Must equal `V8_COROUTINE_PATCH_VERSION` in the patch the linked archive was built with.
-    pub const PATCH_VERSION: i32 = 17;
+    pub const PATCH_VERSION: i32 = 18;
 
     unsafe extern "C" {
         pub fn v8_coroutine_patch_version() -> c_int;
@@ -26,6 +26,25 @@ pub mod coroutine_local {
         pub fn v8_coroutine_microtask_take(isolate: *mut c_void, to: *mut c_void, owner: *mut isize) -> c_int;
         /// Sets the owner that jobs queued from now on carry; 0 clears it. Must fit in 31 bits.
         pub fn v8_coroutine_microtask_owner(isolate: *mut c_void, owner: isize);
+        /// The continuation preserved embedder data of the first job of `queue` (null: the default
+        /// queue) as a handle in the caller's handle scope, or null when the queue is empty.
+        pub fn v8_coroutine_microtask_data(isolate: *mut c_void, queue: *mut c_void) -> *mut c_void;
+    }
+
+    /// The first job's continuation preserved embedder data as a `Local` in `scope`: any value the
+    /// job captured, not only a Smi. `queue` None selects the isolate's default queue; None comes
+    /// back for an empty queue.
+    pub fn microtask_data<'s>(
+        scope: &mut rusty_v8::PinScope<'s, '_>,
+        queue: Option<&rusty_v8::MicrotaskQueue>,
+    ) -> Option<rusty_v8::Local<'s, rusty_v8::Value>> {
+        let isolate: &rusty_v8::Isolate = scope;
+        let raw = isolate_ptr(isolate);
+        let queue = queue.map_or(std::ptr::null_mut(), queue_ptr);
+        let handle = unsafe { v8_coroutine_microtask_data(raw, queue) };
+        // A `Local` is one pointer to its handle slot, which the export returns.
+        (!handle.is_null())
+            .then(|| unsafe { std::mem::transmute::<*mut c_void, rusty_v8::Local<'s, rusty_v8::Value>>(handle) })
     }
 
     /// The `v8::Isolate*` the microtask exports take.
