@@ -8,11 +8,19 @@ fn run<'s>(scope: &mut v8::PinScope<'s, '_>, code: &str) -> v8::Local<'s, v8::Va
     v8::Script::compile(scope, code, None).unwrap().run(scope).unwrap()
 }
 
+/// V8 initializes once per process; the tests of this file share it.
+fn init() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let platform = v8::new_default_platform(0, false).make_shared();
+        v8::V8::initialize_platform(platform);
+        v8::V8::initialize();
+    });
+}
+
 #[test]
 fn jobs_move_one_at_a_time_with_their_owner() {
-    let platform = v8::new_default_platform(0, false).make_shared();
-    v8::V8::initialize_platform(platform);
-    v8::V8::initialize();
+    init();
     let isolate = &mut v8::Isolate::new(Default::default());
     isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
     let raw = isolate_ptr(isolate);
@@ -44,4 +52,45 @@ fn jobs_move_one_at_a_time_with_their_owner() {
     assert_eq!(unsafe { v8_coroutine_microtask_count(raw) }, 0);
     assert_eq!(unsafe { v8_coroutine_microtask_peek(raw) }, -1);
     assert_eq!(unsafe { v8_coroutine_microtask_take(raw, queue_ptr(&queue), &mut owner) }, 0);
+}
+
+/// A job captures whatever the isolate's continuation preserved embedder data holds: `peek` and
+/// `take` report 0 for an object, and `microtask_data` returns the object itself, from the default
+/// queue and from the queue a job moved to.
+#[test]
+fn an_object_owner_comes_back_as_a_value() {
+    init();
+    let isolate = &mut v8::Isolate::new(Default::default());
+    isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+    let raw = isolate_ptr(isolate);
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+    run(scope, "globalThis.log = []; globalThis.frame = { tag: 'frame' }");
+    assert!(microtask_data(scope, None).is_none());
+
+    let frame = run(scope, "frame");
+    scope.set_continuation_preserved_embedder_data(frame);
+    run(scope, "Promise.resolve().then(() => log.push(typeof frame))");
+    scope.set_continuation_preserved_embedder_data(v8::undefined(scope).into());
+    run(scope, "Promise.resolve().then(() => log.push('plain'))");
+
+    // The patch's own Smi report reads an object as no owner: nothing routes by it.
+    assert_eq!(unsafe { v8_coroutine_microtask_peek(raw) }, 0);
+    let data = microtask_data(scope, None).unwrap();
+    assert!(data.strict_equals(frame));
+
+    let queue = v8::MicrotaskQueue::new(scope, v8::MicrotasksPolicy::Explicit);
+    let mut owner = -1;
+    assert_eq!(unsafe { v8_coroutine_microtask_take(raw, queue_ptr(&queue), &mut owner) }, 1);
+    assert_eq!(owner, 0);
+    assert!(microtask_data(scope, Some(&queue)).unwrap().strict_equals(frame));
+    queue.perform_checkpoint(scope);
+    assert!(microtask_data(scope, Some(&queue)).is_none());
+
+    // The second job captured undefined.
+    assert!(microtask_data(scope, None).unwrap().is_undefined());
+    assert_eq!(unsafe { v8_coroutine_microtask_take(raw, queue_ptr(&queue), &mut owner) }, 1);
+    queue.perform_checkpoint(scope);
+    assert_eq!(run(scope, "log.join()").to_rust_string_lossy(scope), "object,plain");
 }
