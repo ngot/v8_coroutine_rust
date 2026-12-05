@@ -43,7 +43,8 @@ pub mod coroutine_local {
         let queue = queue.map_or(std::ptr::null_mut(), queue_ptr);
         let handle = unsafe { v8_coroutine_microtask_data(raw, queue) };
         // A `Local` is one pointer to its handle slot, which the export returns.
-        (!handle.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, rusty_v8::Local<'s, rusty_v8::Value>>(handle) })
+        (!handle.is_null())
+            .then(|| unsafe { std::mem::transmute::<*mut c_void, rusty_v8::Local<'s, rusty_v8::Value>>(handle) })
     }
 
     /// The `v8::Isolate*` the microtask exports take.
