@@ -9,7 +9,7 @@ pub mod coroutine_local {
     use std::ffi::{c_int, c_void};
 
     /// Must equal `V8_COROUTINE_PATCH_VERSION` in the patch the linked archive was built with.
-    pub const PATCH_VERSION: i32 = 18;
+    pub const PATCH_VERSION: i32 = 19;
 
     unsafe extern "C" {
         pub fn v8_coroutine_patch_version() -> c_int;
@@ -22,20 +22,32 @@ pub mod coroutine_local {
         pub fn v8_coroutine_microtask_peek(isolate: *mut c_void) -> isize;
         /// Moves the default queue's first job into the empty, idle queue `to` and stores the
         /// job's owner (a Smi set by `v8_coroutine_microtask_owner`, else 0): 1 when moved, 0
-        /// when there is none or the isolate is terminating, -1 when `to` is busy.
+        /// when there is none or the isolate is terminating, -1 when `to` is busy. It returns 2
+        /// instead of 1 when the job's data is an object (see `microtask_data`). An object with
+        /// embedder fields names its owner in field 0, a Smi.
         pub fn v8_coroutine_microtask_take(isolate: *mut c_void, to: *mut c_void, owner: *mut isize) -> c_int;
         /// Sets the owner that jobs queued from now on carry; 0 clears it. Must fit in 31 bits.
         pub fn v8_coroutine_microtask_owner(isolate: *mut c_void, owner: isize);
         /// The continuation preserved embedder data of the first job of `queue` (null: the default
         /// queue) as a handle in the caller's handle scope, or null when the queue is empty.
+        /// Sets the owner that jobs queued from now on carry to the object a `v8::Global` holds,
+        /// given the global's slot (the pointer it wraps; see `global_slot`). Needs no scope or lock.
+        pub fn v8_coroutine_microtask_owner_slot(isolate: *mut c_void, slot: *mut c_void);
         pub fn v8_coroutine_microtask_data(isolate: *mut c_void, queue: *mut c_void) -> *mut c_void;
+    }
+
+    /// The slot a `Global` wraps, which `v8_coroutine_microtask_owner_slot` takes. It stays valid
+    /// for as long as the `Global` lives.
+    pub fn global_slot<T>(global: &rusty_v8::Global<T>) -> *mut c_void {
+        use rusty_v8::Handle;
+        (unsafe { global.get_unchecked() }) as *const T as *mut c_void
     }
 
     /// The first job's continuation preserved embedder data as a `Local` in `scope`: any value the
     /// job captured, not only a Smi. `queue` None selects the isolate's default queue; None comes
     /// back for an empty queue.
     pub fn microtask_data<'s>(
-        scope: &mut rusty_v8::PinScope<'s, '_>,
+        scope: &mut rusty_v8::PinnedRef<'s, rusty_v8::HandleScope<'_, ()>>,
         queue: Option<&rusty_v8::MicrotaskQueue>,
     ) -> Option<rusty_v8::Local<'s, rusty_v8::Value>> {
         let isolate: &rusty_v8::Isolate = scope;
