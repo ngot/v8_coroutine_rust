@@ -9,7 +9,7 @@ pub mod coroutine_local {
     use std::ffi::{c_int, c_void};
 
     /// Must equal `V8_COROUTINE_PATCH_VERSION` in the patch the linked archive was built with.
-    pub const PATCH_VERSION: i32 = 20;
+    pub const PATCH_VERSION: i32 = 21;
 
     unsafe extern "C" {
         pub fn v8_coroutine_patch_version() -> c_int;
@@ -33,6 +33,11 @@ pub mod coroutine_local {
         /// Sets the owner that jobs queued from now on carry to the object a `v8::Global` holds,
         /// given the global's slot (the pointer it wraps; see `global_slot`). Needs no scope or lock.
         pub fn v8_coroutine_microtask_owner_slot(isolate: *mut c_void, slot: *mut c_void);
+        /// Every job queued from now on in the default queue remembers `turn`, the embedder's id
+        /// of the unit of work that queued it; 0 is none.
+        pub fn v8_coroutine_microtask_turn(isolate: *mut c_void, turn: u32);
+        /// The turn that queued the default queue's first job, or -1 when it is empty.
+        pub fn v8_coroutine_microtask_peek_turn(isolate: *mut c_void) -> i64;
         pub fn v8_coroutine_microtask_data(isolate: *mut c_void, queue: *mut c_void) -> *mut c_void;
     }
 

@@ -13,6 +13,7 @@ fn init() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         let platform = v8::new_default_platform(0, false).make_shared();
+        v8::V8::set_flags_from_string("--allow-natives-syntax");
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
     });
@@ -130,4 +131,88 @@ fn a_carrier_routes_by_its_base_field() {
     assert!(microtask_data(scope, Some(&queue)).unwrap().strict_equals(carrier.into()));
     queue.perform_checkpoint(scope);
     assert_eq!(run(scope, "log.join()").to_rust_string_lossy(scope), "carried");
+}
+
+/// A job remembers the turn that was current when it was queued, through the ring's growth and
+/// across `take`, whatever its owner is.
+#[test]
+fn a_job_remembers_the_turn_that_queued_it() {
+    init();
+    let isolate = &mut v8::Isolate::new(Default::default());
+    isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+    let raw = isolate_ptr(isolate);
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+    run(scope, "globalThis.log = []");
+    assert_eq!(unsafe { v8_coroutine_microtask_peek_turn(raw) }, -1);
+    // Far more jobs than the queue's first capacity, so its ring grows with the turns in it.
+    for turn in 1..=100u32 {
+        unsafe { v8_coroutine_microtask_turn(raw, turn) };
+        run(scope, &format!("Promise.resolve().then(() => log.push({turn}))"));
+    }
+    unsafe { v8_coroutine_microtask_turn(raw, 0) };
+    run(scope, "Promise.resolve().then(() => log.push(0))");
+
+    let queue = v8::MicrotaskQueue::new(scope, v8::MicrotasksPolicy::Explicit);
+    let mut owner = -1;
+    for turn in 1..=100i64 {
+        assert_eq!(unsafe { v8_coroutine_microtask_peek_turn(raw) }, turn);
+        assert_eq!(unsafe { v8_coroutine_microtask_take(raw, queue_ptr(&queue), &mut owner) }, 1);
+        queue.perform_checkpoint(scope);
+    }
+    assert_eq!(unsafe { v8_coroutine_microtask_peek_turn(raw) }, 0);
+    assert_eq!(unsafe { v8_coroutine_microtask_take(raw, queue_ptr(&queue), &mut owner) }, 1);
+    queue.perform_checkpoint(scope);
+    assert_eq!(unsafe { v8_coroutine_microtask_peek_turn(raw) }, -1);
+    assert_eq!(run(scope, "log.length").uint32_value(scope).unwrap(), 101);
+}
+
+/// Jobs queued from optimized code (`await` and `.then` in a function the optimizing compiler
+/// compiled), which enqueue through the builtin rather than the C++ queue, carry the turn too.
+#[test]
+fn optimized_code_stamps_the_turn() {
+    init();
+    let isolate = &mut v8::Isolate::new(Default::default());
+    isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+    let raw = isolate_ptr(isolate);
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+    run(
+        scope,
+        "globalThis.log = [];
+         async function work(n) { await null; log.push(n); }
+         function chain(n) { Promise.resolve().then(() => log.push(n)); }
+         %PrepareFunctionForOptimization(work);
+         %PrepareFunctionForOptimization(chain);
+         work(0); chain(0);
+         %OptimizeFunctionOnNextCall(work);
+         %OptimizeFunctionOnNextCall(chain);",
+    );
+    let queue = v8::MicrotaskQueue::new(scope, v8::MicrotasksPolicy::Explicit);
+    let mut owner = -1;
+    while unsafe { v8_coroutine_microtask_take(raw, queue_ptr(&queue), &mut owner) } == 1 {
+        queue.perform_checkpoint(scope);
+    }
+    run(scope, "log.length = 0");
+    // 100 jobs, more than the first capacity, through the optimized functions.
+    for turn in 1..=50u32 {
+        unsafe { v8_coroutine_microtask_turn(raw, turn) };
+        run(scope, &format!("work({turn}); chain({turn})"));
+    }
+    unsafe { v8_coroutine_microtask_turn(raw, 0) };
+    let mut seen = Vec::new();
+    loop {
+        let turn = unsafe { v8_coroutine_microtask_peek_turn(raw) };
+        if turn < 0 {
+            break;
+        }
+        seen.push(turn);
+        assert_eq!(unsafe { v8_coroutine_microtask_take(raw, queue_ptr(&queue), &mut owner) }, 1);
+        queue.perform_checkpoint(scope);
+    }
+    // `work` queues its continuation after `await null` and `chain` one job: each turn twice.
+    let expected: Vec<i64> = (1..=50).flat_map(|turn| [turn, turn]).collect();
+    assert_eq!(seen, expected);
 }
