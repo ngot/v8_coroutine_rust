@@ -9,7 +9,7 @@ pub mod coroutine_local {
     use std::ffi::{c_int, c_void};
 
     /// Must equal `V8_COROUTINE_PATCH_VERSION` in the patch the linked archive was built with.
-    pub const PATCH_VERSION: i32 = 21;
+    pub const PATCH_VERSION: i32 = 22;
 
     unsafe extern "C" {
         pub fn v8_coroutine_patch_version() -> c_int;
@@ -39,6 +39,16 @@ pub mod coroutine_local {
         /// The turn that queued the default queue's first job, or -1 when it is empty.
         pub fn v8_coroutine_microtask_peek_turn(isolate: *mut c_void) -> i64;
         pub fn v8_coroutine_microtask_data(isolate: *mut c_void, queue: *mut c_void) -> *mut c_void;
+        /// 1 when the isolate is attached to a shared space (`--shared-heap`, implied by
+        /// `--harmony-struct`), else 0.
+        pub fn v8_coroutine_has_shared_space(isolate: *mut c_void) -> c_int;
+        /// Parks the isolate's main-thread heap, so a GC that needs every isolate to reach a
+        /// safepoint does not wait for a thread that is idle outside V8. For the isolate's own
+        /// thread; touch no V8 object until `v8_coroutine_heap_unpark`.
+        pub fn v8_coroutine_heap_park(isolate: *mut c_void);
+        /// Unparks it; blocks while a GC that began meanwhile runs, and runs a shared GC another
+        /// isolate requested of this one.
+        pub fn v8_coroutine_heap_unpark(isolate: *mut c_void);
     }
 
     /// The slot a `Global` wraps, which `v8_coroutine_microtask_owner_slot` takes. It stays valid
@@ -68,6 +78,29 @@ pub mod coroutine_local {
     pub fn isolate_ptr(isolate: &rusty_v8::Isolate) -> *mut c_void {
         // `Isolate` and `UnsafeRawIsolatePtr` are both `repr(transparent)` over the pointer.
         unsafe { std::mem::transmute(isolate.as_raw_isolate_ptr()) }
+    }
+
+    /// Whether the isolate shares a heap with others: only then do `heap_park` and `heap_unpark`
+    /// matter.
+    pub fn has_shared_space(isolate: &rusty_v8::Isolate) -> bool {
+        unsafe { v8_coroutine_has_shared_space(isolate_ptr(isolate)) != 0 }
+    }
+
+    /// Parks the isolate's main-thread heap while its thread waits outside V8. Pair it with
+    /// [`heap_unpark`] on the same thread, and touch no V8 object, handle or scope in between.
+    ///
+    /// # Safety
+    /// The caller is the isolate's thread and the isolate is not already parked.
+    pub unsafe fn heap_park(isolate: &rusty_v8::Isolate) {
+        unsafe { v8_coroutine_heap_park(isolate_ptr(isolate)) }
+    }
+
+    /// Ends a [`heap_park`]; blocks while a GC that began meanwhile runs.
+    ///
+    /// # Safety
+    /// The caller is the isolate's thread and the isolate is parked by `heap_park`.
+    pub unsafe fn heap_unpark(isolate: &rusty_v8::Isolate) {
+        unsafe { v8_coroutine_heap_unpark(isolate_ptr(isolate)) }
     }
 
     /// The `v8::MicrotaskQueue*` the microtask exports take.
