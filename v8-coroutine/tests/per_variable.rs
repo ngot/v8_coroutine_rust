@@ -234,3 +234,33 @@ fn per_thread_asserts_are_per_coroutine() {
     assert_eq!(b.resume(String::new()), Some(Ok("100000".into())));
     assert_eq!(common::finish(&mut a, ""), Ok("33".into()));
 }
+
+/// The continuation preserved embedder data slot: it lives in the isolate data, so a scavenge must
+/// visit it once. Visited once per archived coroutine thread, it copied a young object twice and
+/// left every other reference on the first copy, so the slot and the global no longer named one
+/// object.
+#[test]
+fn the_continuation_preserved_embedder_data_is_visited_once() {
+    common::init("");
+    let js = common::Js::new();
+    let mut a = js.coroutine_with(|scope| {
+        let frame = v8::Object::new(scope);
+        let key = v8::String::new(scope, "frame")?;
+        scope.get_current_context().global(scope).set(scope, key.into(), frame.into())?;
+        scope.set_continuation_preserved_embedder_data(frame.into());
+        // `a` is archived while the churn below scavenges.
+        let _: String = v8_coroutine::suspend();
+        let slot = scope.get_continuation_preserved_embedder_data();
+        let global = scope.get_current_context().global(scope).get(scope, key.into())?;
+        Some(v8::Boolean::new(scope, slot.strict_equals(global)).into())
+    });
+    let churn = "let n = 0; for (let i = 0; i < 200; i++) n += Array.from({ length: 10000 }, (_, j) => ({ j })).length; String(n)";
+    let mut b = js.coroutine(&format!("suspend(); {churn}"));
+    let mut c = js.coroutine(&format!("suspend(); {churn}"));
+    common::start(&mut a);
+    common::start(&mut b);
+    common::start(&mut c);
+    assert_eq!(common::finish(&mut b, ""), Ok("2000000".into()));
+    assert_eq!(common::finish(&mut c, ""), Ok("2000000".into()));
+    assert_eq!(common::finish(&mut a, ""), Ok("true".into()));
+}

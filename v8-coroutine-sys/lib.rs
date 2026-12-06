@@ -9,7 +9,7 @@ pub mod coroutine_local {
     use std::ffi::{c_int, c_void};
 
     /// Must equal `V8_COROUTINE_PATCH_VERSION` in the patch the linked archive was built with.
-    pub const PATCH_VERSION: i32 = 19;
+    pub const PATCH_VERSION: i32 = 20;
 
     unsafe extern "C" {
         pub fn v8_coroutine_patch_version() -> c_int;
