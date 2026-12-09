@@ -202,6 +202,8 @@ struct Current {
     locker: Cell<*mut ()>,
     input: TypeId,
     slots: *mut usize,
+    /// The address V8 treats as this coroutine's JS stack limit; see [`js_stack_limit`].
+    js_limit: usize,
     /// Resumes this coroutine with [`Wake::Release`]; set by [`Coroutine::new`], which knows `R`.
     release: unsafe fn(*const Current),
 }
@@ -240,7 +242,8 @@ impl<In: 'static, R: 'static> Coroutine<In, R> {
         f: impl FnOnce(&mut v8::Locker, In) -> R + 'static,
     ) -> Self {
         let slots = slots_ptr(&stack.slots);
-        let js_limit = (!stack.limited).then(|| stack.stack.limit().get() + STACK_MARGIN);
+        let limit = stack.stack.limit().get() + STACK_MARGIN;
+        let js_limit = (!stack.limited).then_some(limit);
         let shared = Rc::new_cyclic(|weak: &std::rc::Weak<Shared<In, R>>| {
             // The body reaches its `Current` through the allocation it lives in; a `Weak` keeps
             // the coroutine from owning itself.
@@ -267,6 +270,7 @@ impl<In: 'static, R: 'static> Coroutine<In, R> {
                     locker: Cell::new(null_mut()),
                     input: TypeId::of::<In>(),
                     slots,
+                    js_limit: limit,
                     release: release_holder::<In, R>,
                 },
                 co: UnsafeCell::new(ManuallyDrop::new(co)),
@@ -380,6 +384,19 @@ fn running() -> &'static Current {
     assert!(!cur.is_null(), "v8_coroutine::suspend called outside a coroutine");
     // SAFETY: `cur` belongs to the coroutine running this code, which outlives this call.
     unsafe { &*cur }
+}
+
+/// The running coroutine's JS stack limit, or `None` off a coroutine.
+///
+/// It is an address: the lowest stack pointer at which V8 still runs JS on this coroutine, the
+/// bottom of its stack plus [`STACK_MARGIN`]. The stack grows down, so the room JS has left is
+/// `sp - limit`, and V8 throws a `RangeError` once the stack pointer drops below it. The margin
+/// below it is for native code. A read of one thread-local and one field, so it is cheap enough
+/// to ask where V8 itself must not be entered (a promise reject callback, say) and it runs no JS.
+pub fn js_stack_limit() -> Option<usize> {
+    let cur = CURRENT.with(Cell::get);
+    // SAFETY: `cur` belongs to the coroutine running this code, which outlives this call.
+    (!cur.is_null()).then(|| unsafe { (*cur).js_limit })
 }
 
 fn check_input<In: 'static>(cur: &Current) {
