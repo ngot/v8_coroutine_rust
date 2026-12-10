@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "v8-coroutine"
-version = "0.3.19"
+version = "0.3.20"
 dependencies = [
  "corosensei",
  "v8-coroutine-sys",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "v8-coroutine-sys"
-version = "0.3.19"
+version = "0.3.20"
 dependencies = [
  "v8",
 ]
