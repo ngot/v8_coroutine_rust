@@ -9,6 +9,8 @@
 //!
 //! The crate never schedules anything: the caller decides which coroutine resumes next.
 
+mod platform;
+
 use std::any::TypeId;
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::c_void;
@@ -86,35 +88,27 @@ pub fn init() {
             0 => std::thread::available_parallelism().map_or(4, |n| n.get() as u32).min(4),
             set => set,
         };
-        let platform = v8::new_default_platform(threads, false).make_shared();
-        let _ = PLATFORM.set(PlatformHandle(platform.clone()));
+        let platform = v8::new_custom_platform(threads, false, false, platform::Router).make_shared();
+        STARTED.store(true, std::sync::atomic::Ordering::Release);
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
     });
 }
 
-/// The platform [`init`] started, kept so [`pump_platform`] can run its foreground tasks.
-static PLATFORM: std::sync::OnceLock<PlatformHandle> = std::sync::OnceLock::new();
-
-/// Wraps the platform so the static can hold it. V8 platforms are thread-safe; the handle is
-/// only used to pump tasks for an isolate that the calling thread has locked.
-struct PlatformHandle(v8::SharedRef<v8::Platform>);
-
-// SAFETY: the default platform guards its task queues with its own locks, and this handle only
-// ever calls `pump_message_loop` on it.
-unsafe impl Send for PlatformHandle {}
-unsafe impl Sync for PlatformHandle {}
+/// Set once [`init`] has started the platform.
+static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Runs the foreground tasks V8 posted for `isolate` until none is left, without waiting: V8
 /// posts some work, such as `FinalizationRegistry` cleanups, to the platform rather than running
 /// it. The caller holds the isolate's lock, and no coroutine of it may be suspended mid-task.
 /// Does nothing before [`init`].
 pub fn pump_platform(isolate: &v8::Isolate) {
-    let Some(handle) = PLATFORM.get() else {
-        return;
-    };
-    while v8::Platform::pump_message_loop(&handle.0, isolate, false) {}
+    if STARTED.load(std::sync::atomic::Ordering::Acquire) {
+        platform::pump(isolate);
+    }
 }
+
+pub use platform::{IsolateTaskSink, forget_isolate, register_isolate_sink, unregister_isolate_sink};
 
 /// A coroutine's V8 slot table. `Cell` because V8 writes it through a raw pointer.
 type Slots = Rc<[Cell<usize>]>;
