@@ -47,6 +47,14 @@ match co.resume(first_input) {
 | 🔓 Call `release()` before a `Locker` taken outside every coroutine   | A coroutine parked with `park()` still holds the lock                                               |
 | 🧯 Catch panics in native callbacks                                   | A panic must never unwind through V8 frames                                                         |
 
+## 🧰 Foreground tasks and isolates of your own
+
+V8 posts some work for an isolate (a `FinalizationRegistry` cleanup, a Wasm compile callback, a GC job) to the platform.
+The platform `init` starts keeps those tasks per isolate, and `pump_platform(&isolate)` runs them.
+An isolate made by other code, with its own thread and scheduler, registers a sink with `register_isolate_sink(isolate_ptr, sink)` before it runs a script: V8's tasks for it then go to `IsolateTaskSink::post`, which runs them on that thread.
+`unregister_isolate_sink` ends it, and `forget_isolate` drops the tasks queued for an isolate `pump_platform` served.
+Worker thread tasks and jobs are the default platform's, whichever isolate asks.
+
 ## 🏗️ Getting the patched V8
 
 See [`v8-coroutine-sys`](../v8-coroutine-sys/README.md): rusty_v8's build script downloads the patched archive from an [ngot/rusty_v8](https://github.com/ngot/rusty_v8/tree/coroutine) release.
@@ -83,6 +91,7 @@ See [`v8-coroutine-sys`](../v8-coroutine-sys/README.md): rusty_v8's build script
 | Path            | What                                               |
 | --------------- | -------------------------------------------------- |
 | `src/lib.rs`    | `init`, `CoroutineStack`, `Coroutine`, `suspend`   |
+| `src/platform.rs` | The platform's foreground task queues and isolate sinks |
 | `tests/common/` | Hand-driven test harness and the layer 3 scenarios |
 
 ## ⚖️ Licenses
