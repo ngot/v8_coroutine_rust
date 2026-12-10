@@ -39,3 +39,27 @@ fn suspends_with_the_isolate_entered_twice() {
     assert_eq!(b.resume(()), Some(2));
     assert_eq!(a.resume(()), Some(1));
 }
+
+#[test]
+fn another_coroutine_runs_js_while_the_first_waits_entered_twice() {
+    common::init("");
+    let js = Js::new();
+    let mut a = js.coroutine_with(|scope| {
+        let isolate = current_isolate();
+        unsafe { v8__Isolate__Enter(isolate) };
+        unsafe { v8__Isolate__Enter(isolate) };
+        v8_coroutine::suspend::<String>();
+        unsafe { v8__Isolate__Exit(isolate) };
+        unsafe { v8__Isolate__Exit(isolate) };
+        assert_eq!(current_isolate(), isolate);
+        common::run(scope, "'a done'")
+    });
+    let mut b = js.coroutine("[1, 2, 3].map((n) => n * 2).join()");
+
+    common::start(&mut a);
+    // While `a` waits with the foreign entries exited, `b` runs JS on the thread.
+    assert_eq!(common::finish(&mut b, ""), Ok("2,4,6".into()));
+    assert_eq!(common::finish(&mut a, ""), Ok("a done".into()));
+    // Every entry is balanced: nothing stays entered once both are done.
+    assert!(current_isolate().is_null());
+}
