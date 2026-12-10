@@ -411,7 +411,38 @@ pub fn suspend<In: 'static>() -> In {
     let locker = cur.locker.get() as *mut v8::Locker<'static>;
     // SAFETY: both point into the running coroutine's frame. Re-borrowing the Locker while
     // the coroutine body also holds it mirrors rusty_v8's own callbacks re-deriving the isolate.
-    unsafe { (*locker).unlock(|| wait(&*yielder)) }
+    unsafe { unlock_all(&mut *locker, || wait(&*yielder)) }
+}
+
+unsafe extern "C" {
+    fn v8__Isolate__Enter(isolate: *mut std::ffi::c_void);
+    fn v8__Isolate__Exit(isolate: *mut std::ffi::c_void);
+    fn v8__Isolate__TryGetCurrent() -> *mut std::ffi::c_void;
+}
+
+/// `Locker::unlock` for a thread whose isolate was entered more than once, as a foreign embedder
+/// does when it enters the isolate again around a call into JS (`v8::Isolate::Scope` in an addon).
+/// V8 unlocks only an isolate that is exited, so the extra entries are exited first and entered
+/// again after the lock is back, which leaves that code's own scopes balanced.
+unsafe fn unlock_all<R>(locker: &mut v8::Locker<'static>, f: impl FnOnce() -> R) -> R {
+    // SAFETY: the entry stack belongs to this thread, and the lock is held by `locker`.
+    unsafe {
+        let current = v8__Isolate__TryGetCurrent();
+        let mut extra = 0usize;
+        if !current.is_null() {
+            v8__Isolate__Exit(current);
+            while v8__Isolate__TryGetCurrent() == current {
+                v8__Isolate__Exit(current);
+                extra += 1;
+            }
+            v8__Isolate__Enter(current);
+        }
+        let result = locker.unlock(f);
+        for _ in 0..extra {
+            v8__Isolate__Enter(current);
+        }
+        result
+    }
 }
 
 /// Suspends like [`suspend`] but keeps the isolate locked and entered, for a coroutine that is
@@ -433,7 +464,7 @@ pub fn park<In: 'static>() -> In {
     match unsafe { (*yielder).suspend(()) } {
         Wake::Run(input) => input,
         // Someone else needs V8: unlock here, on this stack, and wait as `suspend` does.
-        Wake::Release => unsafe { (*locker).unlock(|| wait(&*yielder)) },
+        Wake::Release => unsafe { unlock_all(&mut *locker, || wait(&*yielder)) },
     }
 }
 
