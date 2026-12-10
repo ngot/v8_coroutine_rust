@@ -12,9 +12,11 @@
 //!
 //! Background (worker thread) tasks and jobs are not touched: the default platform runs them.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 /// Where the foreground tasks of one registered isolate go.
@@ -60,91 +62,156 @@ impl<T> Queue<T> {
     }
 }
 
+/// Everything the platform keeps for one isolate. Each has its own locks, so isolates on different
+/// threads never wait for one another.
 #[derive(Default)]
-struct State {
-    sinks: HashMap<usize, Arc<dyn IsolateTaskSink>>,
-    queues: HashMap<usize, Queue<v8::Task>>,
+struct Slot {
+    /// Taken (before `sink`) by every post and by registration, so a task is either queued before
+    /// the sink is set, and handed to it then, or sent to it directly.
+    queue: Mutex<Queue<v8::Task>>,
+    sink: RwLock<Option<Arc<dyn IsolateTaskSink>>>,
+    /// The tasks in `queue`, readable without its lock: an idle pump costs one load.
+    pending: AtomicUsize,
+    /// Set when the isolate is forgotten, for the cached `Arc` a thread may still hold.
+    dead: AtomicBool,
 }
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
+type Slots = RwLock<HashMap<usize, Arc<Slot>>>;
 
-fn state() -> MutexGuard<'static, Option<State>> {
-    // A panic never happens while the lock is held, so poisoning means nothing here.
-    let mut guard = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.get_or_insert_with(State::default);
-    guard
+static SLOTS: LazyLock<Slots> = LazyLock::new(Default::default);
+
+thread_local! {
+    /// The slot this thread pumped last: a thread pumps its own isolate, so it is almost always it.
+    static LAST: RefCell<Option<(usize, Arc<Slot>)>> = const { RefCell::new(None) };
+}
+
+// A panic never happens while one of these locks is held, so poisoning means nothing here.
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn slot_of(key: usize, create: bool) -> Option<Arc<Slot>> {
+    if let Some(slot) = read(&SLOTS).get(&key) {
+        return Some(slot.clone());
+    }
+    create.then(|| write(&SLOTS).entry(key).or_default().clone())
+}
+
+/// Removes the isolate's slot and drops what it holds, unrun.
+fn remove(key: usize) {
+    let slot = write(&SLOTS).remove(&key);
+    if let Some(slot) = slot {
+        slot.dead.store(true, Ordering::Release);
+        let queue = std::mem::take(&mut *locked(&slot.queue));
+        slot.pending.store(0, Ordering::Release);
+        let sink = write(&slot.sink).take();
+        drop((queue, sink));
+    }
 }
 
 /// Sends `isolate`'s foreground tasks to `sink` from now on. Returns false, changing nothing, when
 /// the isolate already has a sink. Register before the isolate runs any script, and
 /// [`unregister_isolate_sink`] before it is disposed.
 pub fn register_isolate_sink(isolate: *mut c_void, sink: Arc<dyn IsolateTaskSink>) -> bool {
-    let mut guard = state();
-    let state = guard.as_mut().expect("state is made by state()");
-    let key = isolate as usize;
-    if state.sinks.contains_key(&key) {
-        return false;
-    }
-    let waiting = state.queues.remove(&key);
-    state.sinks.insert(key, sink.clone());
-    drop(guard);
+    let slot = slot_of(isolate as usize, true).expect("created");
+    let mut waiting = {
+        let mut queue = locked(&slot.queue);
+        let mut current = write(&slot.sink);
+        if current.is_some() {
+            return false;
+        }
+        *current = Some(sink.clone());
+        slot.pending.store(0, Ordering::Release);
+        std::mem::take(&mut *queue)
+    };
     // What V8 posted before the registration is the sink's now.
-    if let Some(mut queue) = waiting {
-        let now = Instant::now();
-        while let Some(task) = queue.pop(now) {
-            sink.post(task, 0.0, false);
-        }
-        for ((at, _), task) in std::mem::take(&mut queue.delayed) {
-            sink.post(task, at.saturating_duration_since(now).as_secs_f64(), false);
-        }
+    let now = Instant::now();
+    while let Some(task) = waiting.pop(now) {
+        sink.post(task, 0.0, false);
+    }
+    for ((at, _), task) in std::mem::take(&mut waiting.delayed) {
+        sink.post(task, at.saturating_duration_since(now).as_secs_f64(), false);
     }
     true
 }
 
 /// Stops sending `isolate`'s tasks to its sink and drops what was queued for it.
 pub fn unregister_isolate_sink(isolate: *mut c_void) {
-    let mut guard = state();
-    let state = guard.as_mut().expect("state is made by state()");
-    let key = isolate as usize;
-    let sink = state.sinks.remove(&key);
-    let queue = state.queues.remove(&key);
-    drop(guard);
-    drop((sink, queue));
+    remove(isolate as usize);
 }
 
-/// Drops the tasks queued for `isolate`; call it when an isolate [`pump_platform`](crate::pump_platform)
-/// served is disposed.
+/// Drops the tasks queued for `isolate`. [`track_isolate`] does this when the isolate is
+/// disposed; call it directly for an isolate that was not tracked.
 pub fn forget_isolate(isolate: &v8::Isolate) {
+    remove(v8::coroutine_local::isolate_ptr(isolate) as usize);
+}
+
+/// Ends the isolate's slot when the isolate is disposed.
+struct Tracker(usize);
+
+impl Drop for Tracker {
+    fn drop(&mut self) {
+        remove(self.0);
+    }
+}
+
+/// Drops the tasks queued for `isolate` when it is disposed, so the platform keeps nothing for an
+/// isolate that is gone, and a later isolate at the same address starts with none of its tasks.
+/// Call it once, right after the isolate is created.
+pub fn track_isolate(isolate: &mut v8::Isolate) {
     let key = v8::coroutine_local::isolate_ptr(isolate) as usize;
-    let queue = state().as_mut().and_then(|state| state.queues.remove(&key));
-    drop(queue);
+    remove(key);
+    isolate.set_slot(Tracker(key));
+}
+
+/// How many isolates the platform holds tasks or a sink for.
+#[doc(hidden)]
+pub fn tracked_isolates() -> usize {
+    read(&SLOTS).len()
 }
 
 /// Runs the queued foreground tasks of `isolate` until none is ready.
 pub(crate) fn pump(isolate: &v8::Isolate) {
     let key = v8::coroutine_local::isolate_ptr(isolate) as usize;
-    loop {
-        let task = {
-            let mut guard = state();
-            let state = guard.as_mut().expect("state is made by state()");
-            state.queues.get_mut(&key).and_then(|queue| queue.pop(Instant::now()))
+    let cached = LAST.with(|last| {
+        last.borrow()
+            .as_ref()
+            .filter(|(at, slot)| *at == key && !slot.dead.load(Ordering::Acquire))
+            .map(|(_, slot)| slot.clone())
+    });
+    let Some(slot) = cached.or_else(|| {
+        let slot = slot_of(key, false)?;
+        LAST.with(|last| *last.borrow_mut() = Some((key, slot.clone())));
+        Some(slot)
+    }) else {
+        return;
+    };
+    while slot.pending.load(Ordering::Acquire) > 0 {
+        let Some(task) = locked(&slot.queue).pop(Instant::now()) else {
+            return;
         };
-        match task {
-            Some(task) => task.run(),
-            None => return,
-        }
+        slot.pending.fetch_sub(1, Ordering::AcqRel);
+        task.run();
     }
 }
 
 fn post(isolate: *mut c_void, task: v8::Task, delay: f64, non_nestable: bool) {
-    let key = isolate as usize;
+    let slot = slot_of(isolate as usize, true).expect("created");
     let sink = {
-        let mut guard = state();
-        let state = guard.as_mut().expect("state is made by state()");
-        match state.sinks.get(&key) {
-            Some(sink) => sink.clone(),
+        let mut queue = locked(&slot.queue);
+        match read(&slot.sink).clone() {
+            Some(sink) => sink,
             None => {
-                state.queues.entry(key).or_default().push(task, delay, Instant::now());
+                queue.push(task, delay, Instant::now());
+                slot.pending.fetch_add(1, Ordering::AcqRel);
                 return;
             }
         }

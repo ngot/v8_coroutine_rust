@@ -108,7 +108,9 @@ pub fn pump_platform(isolate: &v8::Isolate) {
     }
 }
 
-pub use platform::{IsolateTaskSink, forget_isolate, register_isolate_sink, unregister_isolate_sink};
+pub use platform::{
+    IsolateTaskSink, forget_isolate, register_isolate_sink, track_isolate, tracked_isolates, unregister_isolate_sink,
+};
 
 /// A coroutine's V8 slot table. `Cell` because V8 writes it through a raw pointer.
 type Slots = Rc<[Cell<usize>]>;
