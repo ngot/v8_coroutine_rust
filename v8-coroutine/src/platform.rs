@@ -105,10 +105,29 @@ fn slot_of(key: usize, create: bool) -> Option<Arc<Slot>> {
     create.then(|| write(&SLOTS).entry(key).or_default().clone())
 }
 
-/// Removes the isolate's slot and drops what it holds, unrun.
+/// A slot that takes nothing: what a gone isolate leaves behind.
+fn tombstone() -> Arc<Slot> {
+    let slot = Slot::default();
+    slot.dead.store(true, Ordering::Release);
+    Arc::new(slot)
+}
+
+/// The tombstones kept before the dead ones are swept; an address reused later is revived anyway.
+const TOMBSTONE_LIMIT: usize = 4096;
+
+/// Ends the isolate's slot and drops what it holds, unrun. A tombstone stays under its address,
+/// so a task posted after this (a Wasm compile finishing on a worker thread, V8's own teardown)
+/// is dropped instead of making a slot nothing would ever remove; [`revive`] clears it when an
+/// isolate is made at that address again.
 fn remove(key: usize) {
-    let slot = write(&SLOTS).remove(&key);
-    if let Some(slot) = slot {
+    let old = {
+        let mut slots = write(&SLOTS);
+        if slots.len() >= TOMBSTONE_LIMIT {
+            slots.retain(|_, slot| !slot.dead.load(Ordering::Acquire));
+        }
+        slots.insert(key, tombstone())
+    };
+    if let Some(slot) = old {
         slot.dead.store(true, Ordering::Release);
         let queue = std::mem::take(&mut *locked(&slot.queue));
         slot.pending.store(0, Ordering::Release);
@@ -117,11 +136,21 @@ fn remove(key: usize) {
     }
 }
 
+/// The live slot for an isolate made at `key`, replacing a tombstone from an earlier isolate there.
+fn revive(key: usize) -> Arc<Slot> {
+    let mut slots = write(&SLOTS);
+    let slot = slots.entry(key).or_default();
+    if slot.dead.load(Ordering::Acquire) {
+        *slot = Arc::default();
+    }
+    slot.clone()
+}
+
 /// Sends `isolate`'s foreground tasks to `sink` from now on. Returns false, changing nothing, when
 /// the isolate already has a sink. Register before the isolate runs any script, and
 /// [`unregister_isolate_sink`] before it is disposed.
 pub fn register_isolate_sink(isolate: *mut c_void, sink: Arc<dyn IsolateTaskSink>) -> bool {
-    let slot = slot_of(isolate as usize, true).expect("created");
+    let slot = revive(isolate as usize);
     let mut waiting = {
         let mut queue = locked(&slot.queue);
         let mut current = write(&slot.sink);
@@ -169,13 +198,14 @@ impl Drop for Tracker {
 pub fn track_isolate(isolate: &mut v8::Isolate) {
     let key = v8::coroutine_local::isolate_ptr(isolate) as usize;
     remove(key);
+    revive(key);
     isolate.set_slot(Tracker(key));
 }
 
 /// How many isolates the platform holds tasks or a sink for.
 #[doc(hidden)]
 pub fn tracked_isolates() -> usize {
-    read(&SLOTS).len()
+    read(&SLOTS).values().filter(|slot| !slot.dead.load(Ordering::Acquire)).count()
 }
 
 /// Runs the queued foreground tasks of `isolate` until none is ready.
@@ -188,7 +218,7 @@ pub(crate) fn pump(isolate: &v8::Isolate) {
             .map(|(_, slot)| slot.clone())
     });
     let Some(slot) = cached.or_else(|| {
-        let slot = slot_of(key, false)?;
+        let slot = slot_of(key, false).filter(|slot| !slot.dead.load(Ordering::Acquire))?;
         LAST.with(|last| *last.borrow_mut() = Some((key, slot.clone())));
         Some(slot)
     }) else {
@@ -205,6 +235,10 @@ pub(crate) fn pump(isolate: &v8::Isolate) {
 
 fn post(isolate: *mut c_void, task: v8::Task, delay: f64, non_nestable: bool) {
     let slot = slot_of(isolate as usize, true).expect("created");
+    // A gone isolate's task is dropped: nothing would run it.
+    if slot.dead.load(Ordering::Acquire) {
+        return;
+    }
     let sink = {
         let mut queue = locked(&slot.queue);
         match read(&slot.sink).clone() {
@@ -284,5 +318,22 @@ mod tests {
 
         assert_eq!(queue.pop(start), Some(1));
         assert_eq!(queue.pop(start), Some(2));
+    }
+
+    #[test]
+    fn a_removed_isolate_leaves_a_tombstone_until_one_is_made_there_again() {
+        let key = 0x7000_0000_usize;
+        let live = revive(key);
+        assert!(!live.dead.load(Ordering::Acquire));
+
+        remove(key);
+        // A post that finds the key sees a dead slot and drops its task.
+        assert!(slot_of(key, true).unwrap().dead.load(Ordering::Acquire));
+        assert!(live.dead.load(Ordering::Acquire));
+
+        let again = revive(key);
+        assert!(!again.dead.load(Ordering::Acquire));
+        assert!(!Arc::ptr_eq(&live, &again));
+        remove(key);
     }
 }
