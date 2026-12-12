@@ -9,6 +9,8 @@
 //!
 //! The crate never schedules anything: the caller decides which coroutine resumes next.
 
+mod platform;
+
 use std::any::TypeId;
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::c_void;
@@ -86,35 +88,29 @@ pub fn init() {
             0 => std::thread::available_parallelism().map_or(4, |n| n.get() as u32).min(4),
             set => set,
         };
-        let platform = v8::new_default_platform(threads, false).make_shared();
-        let _ = PLATFORM.set(PlatformHandle(platform.clone()));
+        let platform = v8::new_custom_platform(threads, false, false, platform::Router).make_shared();
+        STARTED.store(true, std::sync::atomic::Ordering::Release);
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
     });
 }
 
-/// The platform [`init`] started, kept so [`pump_platform`] can run its foreground tasks.
-static PLATFORM: std::sync::OnceLock<PlatformHandle> = std::sync::OnceLock::new();
-
-/// Wraps the platform so the static can hold it. V8 platforms are thread-safe; the handle is
-/// only used to pump tasks for an isolate that the calling thread has locked.
-struct PlatformHandle(v8::SharedRef<v8::Platform>);
-
-// SAFETY: the default platform guards its task queues with its own locks, and this handle only
-// ever calls `pump_message_loop` on it.
-unsafe impl Send for PlatformHandle {}
-unsafe impl Sync for PlatformHandle {}
+/// Set once [`init`] has started the platform.
+static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Runs the foreground tasks V8 posted for `isolate` until none is left, without waiting: V8
 /// posts some work, such as `FinalizationRegistry` cleanups, to the platform rather than running
 /// it. The caller holds the isolate's lock, and no coroutine of it may be suspended mid-task.
 /// Does nothing before [`init`].
 pub fn pump_platform(isolate: &v8::Isolate) {
-    let Some(handle) = PLATFORM.get() else {
-        return;
-    };
-    while v8::Platform::pump_message_loop(&handle.0, isolate, false) {}
+    if STARTED.load(std::sync::atomic::Ordering::Acquire) {
+        platform::pump(isolate);
+    }
 }
+
+pub use platform::{
+    IsolateTaskSink, forget_isolate, register_isolate_sink, track_isolate, tracked_isolates, unregister_isolate_sink,
+};
 
 /// A coroutine's V8 slot table. `Cell` because V8 writes it through a raw pointer.
 type Slots = Rc<[Cell<usize>]>;
@@ -202,6 +198,8 @@ struct Current {
     locker: Cell<*mut ()>,
     input: TypeId,
     slots: *mut usize,
+    /// The address V8 treats as this coroutine's JS stack limit; see [`js_stack_limit`].
+    js_limit: usize,
     /// Resumes this coroutine with [`Wake::Release`]; set by [`Coroutine::new`], which knows `R`.
     release: unsafe fn(*const Current),
 }
@@ -240,7 +238,8 @@ impl<In: 'static, R: 'static> Coroutine<In, R> {
         f: impl FnOnce(&mut v8::Locker, In) -> R + 'static,
     ) -> Self {
         let slots = slots_ptr(&stack.slots);
-        let js_limit = (!stack.limited).then(|| stack.stack.limit().get() + STACK_MARGIN);
+        let limit = stack.stack.limit().get() + STACK_MARGIN;
+        let js_limit = (!stack.limited).then_some(limit);
         let shared = Rc::new_cyclic(|weak: &std::rc::Weak<Shared<In, R>>| {
             // The body reaches its `Current` through the allocation it lives in; a `Weak` keeps
             // the coroutine from owning itself.
@@ -267,6 +266,7 @@ impl<In: 'static, R: 'static> Coroutine<In, R> {
                     locker: Cell::new(null_mut()),
                     input: TypeId::of::<In>(),
                     slots,
+                    js_limit: limit,
                     release: release_holder::<In, R>,
                 },
                 co: UnsafeCell::new(ManuallyDrop::new(co)),
@@ -382,6 +382,19 @@ fn running() -> &'static Current {
     unsafe { &*cur }
 }
 
+/// The running coroutine's JS stack limit, or `None` off a coroutine.
+///
+/// It is an address: the lowest stack pointer at which V8 still runs JS on this coroutine, the
+/// bottom of its stack plus [`STACK_MARGIN`]. The stack grows down, so the room JS has left is
+/// `sp - limit`, and V8 throws a `RangeError` once the stack pointer drops below it. The margin
+/// below it is for native code. A read of one thread-local and one field, so it is cheap enough
+/// to ask where V8 itself must not be entered (a promise reject callback, say) and it runs no JS.
+pub fn js_stack_limit() -> Option<usize> {
+    let cur = CURRENT.with(Cell::get);
+    // SAFETY: `cur` belongs to the coroutine running this code, which outlives this call.
+    (!cur.is_null()).then(|| unsafe { (*cur).js_limit })
+}
+
 fn check_input<In: 'static>(cur: &Current) {
     assert_eq!(cur.input, TypeId::of::<In>(), "v8_coroutine::suspend::<In> does not match the coroutine's input type");
 }
@@ -398,7 +411,38 @@ pub fn suspend<In: 'static>() -> In {
     let locker = cur.locker.get() as *mut v8::Locker<'static>;
     // SAFETY: both point into the running coroutine's frame. Re-borrowing the Locker while
     // the coroutine body also holds it mirrors rusty_v8's own callbacks re-deriving the isolate.
-    unsafe { (*locker).unlock(|| wait(&*yielder)) }
+    unsafe { unlock_all(&mut *locker, || wait(&*yielder)) }
+}
+
+unsafe extern "C" {
+    fn v8__Isolate__Enter(isolate: *mut std::ffi::c_void);
+    fn v8__Isolate__Exit(isolate: *mut std::ffi::c_void);
+    fn v8__Isolate__TryGetCurrent() -> *mut std::ffi::c_void;
+}
+
+/// `Locker::unlock` for a thread whose isolate was entered more than once, as a foreign embedder
+/// does when it enters the isolate again around a call into JS (`v8::Isolate::Scope` in an addon).
+/// V8 unlocks only an isolate that is exited, so the extra entries are exited first and entered
+/// again after the lock is back, which leaves that code's own scopes balanced.
+unsafe fn unlock_all<R>(locker: &mut v8::Locker<'static>, f: impl FnOnce() -> R) -> R {
+    // SAFETY: the entry stack belongs to this thread, and the lock is held by `locker`.
+    unsafe {
+        let current = v8__Isolate__TryGetCurrent();
+        let mut extra = 0usize;
+        if !current.is_null() {
+            v8__Isolate__Exit(current);
+            while v8__Isolate__TryGetCurrent() == current {
+                v8__Isolate__Exit(current);
+                extra += 1;
+            }
+            v8__Isolate__Enter(current);
+        }
+        let result = locker.unlock(f);
+        for _ in 0..extra {
+            v8__Isolate__Enter(current);
+        }
+        result
+    }
 }
 
 /// Suspends like [`suspend`] but keeps the isolate locked and entered, for a coroutine that is
@@ -420,7 +464,7 @@ pub fn park<In: 'static>() -> In {
     match unsafe { (*yielder).suspend(()) } {
         Wake::Run(input) => input,
         // Someone else needs V8: unlock here, on this stack, and wait as `suspend` does.
-        Wake::Release => unsafe { (*locker).unlock(|| wait(&*yielder)) },
+        Wake::Release => unsafe { unlock_all(&mut *locker, || wait(&*yielder)) },
     }
 }
 
