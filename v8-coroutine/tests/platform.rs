@@ -138,3 +138,33 @@ fn an_isolate_registers_once() {
 
     unregister_isolate_sink(key);
 }
+
+/// A new isolate made where a forgotten one was gets its tasks, whatever the allocator reuses.
+#[test]
+fn an_isolate_made_at_a_forgotten_ones_address_keeps_its_tasks_for_pump_platform() {
+    common::init("");
+    let mut reused = false;
+
+    for _ in 0..200 {
+        let first = v8::Isolate::new(Default::default());
+        let address = isolate_ptr(&first);
+        forget_isolate(&first);
+        drop(first);
+
+        let mut second = v8::Isolate::new(Default::default());
+        if isolate_ptr(&second) != address {
+            continue;
+        }
+        reused = true;
+
+        let context = collect_garbage_with_a_cleanup_pending(&mut second);
+
+        second.low_memory_notification();
+        pump_platform(&second);
+
+        assert_eq!(cleaned(&mut second, &context), "1");
+        forget_isolate(&second);
+        break;
+    }
+    assert!(reused, "the allocator never reused an isolate address");
+}
