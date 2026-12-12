@@ -273,6 +273,12 @@ impl v8::PlatformImpl for Router {
         post(isolate, task, delay_in_seconds, true);
     }
 
+    // V8 asks for a new isolate's task runner while setting it up, before it posts a task: an
+    // isolate made where a gone one was must not inherit the tombstone, or its tasks are dropped.
+    fn isolate_created(&self, isolate: *mut c_void) {
+        revive(isolate as usize);
+    }
+
     // The platform is made without idle task support, so V8 never posts one.
     fn post_idle_task(&self, _isolate: *mut c_void, _task: v8::IdleTask) {}
 }
