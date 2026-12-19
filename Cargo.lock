@@ -657,15 +657,16 @@ dependencies = [
 
 [[package]]
 name = "v8-coroutine"
-version = "0.3.21"
+version = "0.3.22"
 dependencies = [
  "corosensei",
+ "libc",
  "v8-coroutine-sys",
 ]
 
 [[package]]
 name = "v8-coroutine-sys"
-version = "0.3.21"
+version = "0.3.22"
 dependencies = [
  "v8",
 ]
