@@ -56,8 +56,8 @@ fn native_code_has_the_reservation_below_the_budget() {
     let mut c = Coroutine::new(stack, js.isolate.clone(), |_, ()| (sp(), js_stack_limit().unwrap()));
     let (at, limit) = c.resume(()).unwrap();
     v8_coroutine::set_stack_config(StackConfig::default());
-    // JS stops 448 KB below the top, and 7.5 MB of the stack lie below that limit.
-    assert!(at - limit < config.js_budget() + 4096, "sp {at:#x}, limit {limit:#x}");
+    // JS stops 448 KB (and a page, up to 64 KB) below the top, and 7.5 MB of the stack lie below that limit.
+    assert!(at - limit < config.js_budget() + 64 * 1024, "sp {at:#x}, limit {limit:#x}");
     assert!(size - (at - limit) > 7 * 1024 * 1024, "{size}");
 }
 
