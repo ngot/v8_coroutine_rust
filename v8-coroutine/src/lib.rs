@@ -42,7 +42,11 @@ pub fn set_platform_threads(threads: u32) {
 /// its input, below V8's own [`STACK_MARGIN`].
 ///
 /// Reserving is cheap: only touched pages are committed, and the kernel is told not to back the
-/// reservation with huge pages (see [`CoroutineStack::new`]). The JS budget alone decides the
+/// reservation with huge pages (see [`CoroutineStack::new`]). Under `vm.overcommit_memory=2` it is
+/// not: the kernel charges the whole writable reservation to the commit limit when the stack is
+/// made, so 1,000 coroutines of 8 MB charge 8 GB. An embedder reads `/proc/sys/vm/overcommit_memory`
+/// and keeps [`StackConfig::DEFAULT`] when it is 2; the fallback in [`CoroutineStack::new`] helps
+/// only once that limit is used up. The JS budget alone decides the
 /// recursion depth, so a larger reservation never changes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StackConfig {
@@ -244,15 +248,14 @@ impl CoroutineStack {
     /// pages. Where the system has no such call it does nothing.
     pub fn trim(&mut self, keep: usize) -> bool {
         let (limit, base) = (self.stack.limit().get(), self.stack.base().get());
-        let page = 4096;
+        let page = page_size();
         let top = base.saturating_sub(keep) & !(page - 1);
         let bottom = limit + page; // the guard page is the lowest
         // One `mincore` of the page below the mark decides whether the stack went that deep.
         if top < bottom + page || !page_resident(top - page) {
             return false;
         }
-        release_pages(bottom, top - bottom);
-        true
+        release_pages(bottom, top - bottom)
     }
 
     /// The stack's usable size in bytes.
@@ -330,15 +333,30 @@ fn page_resident(_address: usize) -> bool {
     false
 }
 
+/// The system's page size, read once.
+fn page_size() -> usize {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        #[cfg(unix)]
+        // SAFETY: `sysconf` reads a constant.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        #[cfg(not(unix))]
+        let size = 4096;
+        if size > 0 { size as usize } else { 4096 }
+    })
+}
+
 /// Returns the pages of `[start, start + len)` to the kernel; their contents read as zeros after.
 #[cfg(target_os = "linux")]
-fn release_pages(start: usize, len: usize) {
+fn release_pages(start: usize, len: usize) -> bool {
     // SAFETY: the range lies in an idle stack the caller owns, whose contents are dead.
-    unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_DONTNEED) };
+    unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_DONTNEED) == 0 }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn release_pages(_start: usize, _len: usize) {}
+fn release_pages(_start: usize, _len: usize) -> bool {
+    false
+}
 
 #[cfg(not(target_os = "linux"))]
 #[doc(hidden)]
@@ -370,9 +388,11 @@ impl<In: 'static, R: 'static> Coroutine<In, R> {
         f: impl FnOnce(&mut v8::Locker, In) -> R + 'static,
     ) -> Self {
         let slots = slots_ptr(&stack.slots);
-        // The lowest address JS may reach: the budget below the top, and never inside the margin.
         let bounds = (stack.stack.limit().get(), stack.stack.base().get());
-        let limit = (stack.stack.base().get() - stack.js_budget).max(stack.stack.limit().get() + STACK_MARGIN);
+        // One page more than the budget, the page the old `limit() + STACK_MARGIN` also counted (the guard
+        // page's slot), so a default stack keeps its old address; never inside the margin.
+        let limit =
+            (stack.stack.base().get() - stack.js_budget - page_size()).max(stack.stack.limit().get() + STACK_MARGIN);
         let js_limit = (!stack.limited).then_some(limit);
         let shared = Rc::new_cyclic(|weak: &std::rc::Weak<Shared<In, R>>| {
             // The body reaches its `Current` through the allocation it lives in; a `Weak` keeps
@@ -443,7 +463,9 @@ impl<In: 'static, R: 'static> Coroutine<In, R> {
     ///
     /// It first asks the kernel whether the page just below that boundary is resident (one
     /// `mincore` of one page), and only a stack that went that deep pays for `madvise`. Returns
-    /// whether it released pages. Does nothing before the first suspend or off Linux.
+    /// whether it released pages. `mincore` reports a swapped-out page as not resident, so a stack
+    /// whose deep pages are in swap is not trimmed: harmless, but a limit. Does nothing before the
+    /// first suspend or off Linux.
     pub fn trim_suspended(&mut self, keep: usize) -> bool {
         let cur = &self.shared.current;
         let sp = cur.sp.get();
@@ -453,14 +475,13 @@ impl<In: 'static, R: 'static> Coroutine<In, R> {
         let (limit, base) = cur.bounds;
         // The red zone, and the registers the switch saved below the frame.
         const BELOW_SP: usize = 16 * 1024;
-        let page = 4096;
+        let page = page_size();
         let top = (base.saturating_sub(keep)).min(sp.saturating_sub(BELOW_SP)) & !(page - 1);
         let bottom = limit + page; // the guard page is the lowest
         if top < bottom + page || !page_resident(top - page) {
             return false;
         }
-        release_pages(bottom, top - bottom);
-        true
+        release_pages(bottom, top - bottom)
     }
 
     /// Returns the stack (and its V8 identity) of a finished coroutine for reuse.
@@ -473,7 +494,7 @@ impl<In: 'static, R: 'static> Coroutine<In, R> {
         let js_limit = shared.current.js_limit;
         let co = ManuallyDrop::into_inner(shared.co.into_inner());
         let stack = co.into_stack();
-        let js_budget = stack.base().get() - js_limit;
+        let js_budget = stack.base().get() - js_limit - page_size();
         CoroutineStack { stack, slots, limited: true, js_budget }
     }
 }
@@ -636,8 +657,6 @@ pub fn park<In: 'static>() -> In {
     }
 }
 
-/// Yields until the coroutine is resumed with an input. A release request finds nothing to give
-/// back while the isolate is already unlocked, so it just yields again.
 /// Records where the running coroutine is about to switch away, for [`Coroutine::trim_suspended`].
 #[inline(never)]
 fn note_sp() {
@@ -645,6 +664,8 @@ fn note_sp() {
     running().sp.set(std::hint::black_box(&x) as *const u8 as usize);
 }
 
+/// Yields until the coroutine is resumed with an input. A release request finds nothing to give
+/// back while the isolate is already unlocked, so it just yields again.
 fn wait<In>(yielder: &Yielder<Wake<In>, ()>) -> In {
     loop {
         note_sp();

@@ -8,16 +8,6 @@ use v8_coroutine::{Coroutine, CoroutineStack, STACK_MARGIN, STACK_SIZE, StackCon
 
 const FLAGS: &str = "--no-freeze-flags-after-init --no-sparkplug --no-maglev --no-turbofan";
 
-const DEPTH: &str = "let d = 0; function f() { d++; f(); }
-let name = 'none'; try { f(); } catch (e) { name = e.constructor.name; } `${d} ${name}`";
-
-fn depth(js: &common::Js) -> usize {
-    let mut c = js.coroutine(DEPTH);
-    let out = c.resume(String::new()).expect("finishes").expect("no exception");
-    assert!(out.ends_with(" RangeError"), "{out}");
-    out.split(' ').next().unwrap().parse().unwrap()
-}
-
 #[inline(never)]
 fn sp() -> usize {
     let x = 0u8;
@@ -32,19 +22,26 @@ fn the_default_is_the_old_stack() {
 }
 
 #[test]
-fn a_larger_reservation_keeps_the_depth() {
+fn a_larger_reservation_keeps_the_room_for_js() {
     common::init(FLAGS);
     let js = common::Js::new();
-    let before = depth(&js);
+    // Bytes between the first frame and the JS limit. Recursion depth follows it, but varies by
+    // tens of percent between runs (feedback vectors allocate lazily), so it is not compared.
+    let room = || {
+        let mut c =
+            Coroutine::new(CoroutineStack::new(), js.isolate.clone(), |_, ()| (sp(), js_stack_limit().unwrap()));
+        let (at, limit) = c.resume(()).unwrap();
+        at - limit
+    };
+    let default_room = room();
     v8_coroutine::set_stack_config(StackConfig::default().mapping(8 * 1024 * 1024));
-    let after = depth(&js);
-    // The same budget, so the same depth to the frame.
-    assert_eq!(before, after);
-    // The budget alone moves it.
-    v8_coroutine::set_stack_config(StackConfig::new(2 * STACK_SIZE).mapping(8 * 1024 * 1024));
-    let bigger = depth(&js);
+    // The same budget, so the same room for JS to the byte, whatever the reservation.
+    assert_eq!(room(), default_room);
+    // The budget alone moves it, by what it grew.
+    let bigger = StackConfig::new(2 * STACK_SIZE).mapping(8 * 1024 * 1024);
+    v8_coroutine::set_stack_config(bigger);
+    assert_eq!(room(), default_room + bigger.js_budget() - StackConfig::default().js_budget());
     v8_coroutine::set_stack_config(StackConfig::default());
-    assert!(bigger * 10 > before * 20, "before {before}, bigger {bigger}");
 }
 
 #[test]
@@ -184,6 +181,7 @@ fn rss_kb(address: usize) -> usize {
 }
 
 /// Touches `bytes` of the stack below the caller.
+#[cfg(target_os = "linux")]
 #[inline(never)]
 fn deep(bytes: usize) -> usize {
     let mut page = [0u8; 4096];
@@ -218,6 +216,7 @@ fn trim_returns_the_deep_pages_of_an_idle_stack() {
 
 /// Recurses `pages` frames of a page each, filled with a pattern, suspends at the bottom, and
 /// checks every frame's pattern on the way back.
+#[cfg(target_os = "linux")]
 #[inline(never)]
 fn pattern(pages: usize, seed: u8) -> usize {
     let mut page = [seed; 4096];
