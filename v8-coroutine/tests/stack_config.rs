@@ -207,7 +207,8 @@ fn trim_returns_the_deep_pages_of_an_idle_stack() {
     let used = rss_kb(at);
     assert!(used > 6 * 1024, "{used} kB");
     let mut stack = c.into_stack();
-    stack.trim(512 * 1024);
+    assert!(stack.trim(512 * 1024));
+    assert!(!stack.trim(512 * 1024), "nothing left");
     let kept = rss_kb(at);
     assert!(kept < 1024, "{kept} kB left of {used} kB");
     // A trimmed stack runs the next coroutine as before.

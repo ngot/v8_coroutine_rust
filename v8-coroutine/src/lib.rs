@@ -239,13 +239,20 @@ impl CoroutineStack {
     /// Gives the kernel back the pages of the stack that lie more than `keep` bytes below its top,
     /// which a deep native call may have touched (`MADV_DONTNEED` on Linux: the next touch reads
     /// zeros and commits a fresh page). Call it on a stack that is idle, such as one going back to a
-    /// pool; the pages a request uses within `keep` stay committed. Where the system has no such
-    /// call it does nothing.
-    pub fn trim(&mut self, keep: usize) {
+    /// pool; the pages a request uses within `keep` stay committed. It first asks the kernel, with one
+    /// `mincore` of one page, whether the stack went below that mark, and returns whether it released
+    /// pages. Where the system has no such call it does nothing.
+    pub fn trim(&mut self, keep: usize) -> bool {
         let (limit, base) = (self.stack.limit().get(), self.stack.base().get());
-        if base - limit > keep {
-            release_pages(limit, base - limit - keep);
+        let page = 4096;
+        let top = base.saturating_sub(keep) & !(page - 1);
+        let bottom = limit + page; // the guard page is the lowest
+        // One `mincore` of the page below the mark decides whether the stack went that deep.
+        if top < bottom + page || !page_resident(top - page) {
+            return false;
         }
+        release_pages(bottom, top - bottom);
+        true
     }
 
     /// The stack's usable size in bytes.
