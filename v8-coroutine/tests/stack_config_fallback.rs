@@ -2,11 +2,12 @@
 //! never missing because the larger one did not fit. One test, alone in its process: it lowers
 //! the address-space limit of the whole process.
 
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use v8_coroutine::{CoroutineStack, STACK_MARGIN, StackConfig};
 
-#[cfg(target_os = "linux")]
 #[test]
 fn falls_back_when_the_address_space_is_limited() {
     common::init("");
