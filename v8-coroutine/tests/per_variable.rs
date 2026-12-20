@@ -176,7 +176,7 @@ fn thread_id_is_per_coroutine() {
     assert!(a.step());
 }
 
-/// thread_stack_start: each coroutine's stack guard comes from its own stack, so deep recursion
+/// os_thread_stack_start: each coroutine's stack guard comes from its own stack, so deep recursion
 /// is a RangeError at a sane depth on every coroutine (with the OS thread's stack start, the
 /// first throw would hit V8's IsOnCentralStack CHECK, or overflow at once).
 #[test]
@@ -209,6 +209,37 @@ fn reserved_stack_limit_is_per_coroutine() {
     common::start(&mut b);
     assert_eq!(common::finish(&mut a, ""), Ok("2000000".into()));
     assert_eq!(common::finish(&mut b, ""), Ok("2000000".into()));
+}
+
+/// Slot table indices the patch added in version 25 (see `CoroutineSlot` in src/base/coroutine-local.h).
+const K_STACK_START: usize = 5;
+const K_CUSTOM_STACK_START: usize = 7;
+const K_INSPECTOR_ACTIVE_ENTRIES: usize = 8;
+
+/// custom_thread_stack_start and the inspector's activeEntries: both are per coroutine and a new
+/// coroutine starts with neither (a custom stack start names a frame of one stack, and the entry
+/// list's nodes live on one stack), and one coroutine's value never shows in another's table.
+#[test]
+fn custom_stack_start_and_inspector_entries_are_per_coroutine() {
+    common::init("");
+    assert_eq!(unsafe { ffi::v8_coroutine_slot_count() }, 9, "the slot table changed: update the indices above");
+    let js = common::Js::new();
+    let churn = "suspend(); let n = 0; for (let i = 0; i < 100; i++) n += Array.from({ length: 10000 }, (_, j) => ({ j })).length; String(n)";
+    let (mut a, mut b) = (js.coroutine(churn), js.coroutine(churn));
+    for co in [&a, &b] {
+        assert_eq!(co.slot_value(K_CUSTOM_STACK_START), 0, "a new coroutine has a custom stack start");
+        assert_eq!(co.slot_value(K_INSPECTOR_ACTIVE_ENTRIES), 0, "a new coroutine has active inspector entries");
+        assert_ne!(co.slot_value(K_STACK_START), 0);
+    }
+    common::start(&mut a);
+    common::start(&mut b);
+    // A names its own stack start as an override, which is what StackStartScope does on a stack;
+    // the GCs that follow, on both coroutines, run with it set on A only.
+    a.set_slot_value(K_CUSTOM_STACK_START, a.slot_value(K_STACK_START));
+    assert_eq!(b.slot_value(K_CUSTOM_STACK_START), 0, "A's override shows in B's table");
+    assert_eq!(common::finish(&mut a, ""), Ok("1000000".into()));
+    assert_eq!(common::finish(&mut b, ""), Ok("1000000".into()));
+    assert_eq!(b.slot_value(K_CUSTOM_STACK_START), 0);
 }
 
 /// current_per_thread_assert_data: a coroutine holding a `ValueView` (which opens a

@@ -431,6 +431,19 @@ impl<In: 'static, R: 'static> Coroutine<In, R> {
         Coroutine { shared, slots: stack.slots }
     }
 
+    /// The value of slot `index` of this coroutine's V8 slot table. For the layer 2 tests, which
+    /// check what V8 wrote where; no code of a program has a use for it.
+    #[doc(hidden)]
+    pub fn slot_value(&self, index: usize) -> usize {
+        self.slots[index].get()
+    }
+
+    /// Sets slot `index` of this coroutine's table, as V8 would; for the layer 2 tests only.
+    #[doc(hidden)]
+    pub fn set_slot_value(&self, index: usize, value: usize) {
+        self.slots[index].set(value)
+    }
+
     /// Runs the coroutine until it calls [`suspend`] or [`park`] (`None`) or returns (`Some`).
     ///
     /// A different coroutine parked holding the isolate is first resumed just long enough to give
