@@ -548,8 +548,7 @@ unsafe fn resume_raw<In, R>(shared: &Shared<In, R>, wake: Wake<In>) -> Coroutine
     }
     DEPTH.with(|d| d.set(d.get() + 1));
     let scopes = v8::exchange_scope_owner(shared.current.scope_state.get());
-    let _restore =
-        Restore { outer: CURRENT.with(|c| c.replace(&shared.current)), inner: &shared.current, scopes };
+    let _restore = Restore { outer: CURRENT.with(|c| c.replace(&shared.current)), inner: &shared.current, scopes };
     unsafe { ffi::v8_coroutine_slots_use(shared.current.slots) };
     unsafe { (*shared.co.get()).resume(wake) }
 }
