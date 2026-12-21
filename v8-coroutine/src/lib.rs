@@ -297,6 +297,9 @@ struct Current {
     bounds: (usize, usize),
     /// An address just above the frames of the last suspend, 0 before the first.
     sp: Cell<usize>,
+    /// The scopes this coroutine has open, as rusty_v8 counts them per thread of execution
+    /// (`v8::exchange_scope_owner`): kept here while the coroutine is not the running one.
+    scope_state: Cell<v8::ScopeOwnerState>,
     /// Resumes this coroutine with [`Wake::Release`]; set by [`Coroutine::new`], which knows `R`.
     release: unsafe fn(*const Current),
 }
@@ -423,12 +426,26 @@ impl<In: 'static, R: 'static> Coroutine<In, R> {
                     js_limit: limit,
                     bounds,
                     sp: Cell::new(0),
+                    scope_state: Cell::new(v8::ScopeOwnerState::NONE),
                     release: release_holder::<In, R>,
                 },
                 co: UnsafeCell::new(ManuallyDrop::new(co)),
             }
         });
         Coroutine { shared, slots: stack.slots }
+    }
+
+    /// The value of slot `index` of this coroutine's V8 slot table. For the layer 2 tests, which
+    /// check what V8 wrote where; no code of a program has a use for it.
+    #[doc(hidden)]
+    pub fn slot_value(&self, index: usize) -> usize {
+        self.slots[index].get()
+    }
+
+    /// Sets slot `index` of this coroutine's table, as V8 would; for the layer 2 tests only.
+    #[doc(hidden)]
+    pub fn set_slot_value(&self, index: usize, value: usize) {
+        self.slots[index].set(value)
     }
 
     /// Runs the coroutine until it calls [`suspend`] or [`park`] (`None`) or returns (`Some`).
@@ -510,20 +527,28 @@ impl<In: 'static, R: 'static> Coroutine<In, R> {
 /// switch adds a mispredicted return on the way back out.
 #[inline(always)]
 unsafe fn resume_raw<In, R>(shared: &Shared<In, R>, wake: Wake<In>) -> CoroutineResult<(), R> {
-    struct Restore(*const Current);
+    struct Restore {
+        outer: *const Current,
+        inner: *const Current,
+        /// The scopes the resumer had open.
+        scopes: v8::ScopeOwnerState,
+    }
     impl Drop for Restore {
         fn drop(&mut self) {
             // Back to the resumer's V8 slot table, also if the coroutine panicked: the OS
-            // thread's own (null) or, for a nested resume, the outer coroutine's.
-            let outer = self.0;
+            // thread's own (null) or, for a nested resume, the outer coroutine's. The coroutine
+            // keeps the scopes it still has open, and the resumer gets its own back.
+            let outer = self.outer;
             let slots = if outer.is_null() { null_mut() } else { unsafe { (*outer).slots } };
             unsafe { ffi::v8_coroutine_slots_use(slots) };
+            unsafe { (*self.inner).scope_state.set(v8::exchange_scope_owner(self.scopes)) };
             CURRENT.with(|c| c.set(outer));
             DEPTH.with(|d| d.set(d.get() - 1));
         }
     }
     DEPTH.with(|d| d.set(d.get() + 1));
-    let _restore = Restore(CURRENT.with(|c| c.replace(&shared.current)));
+    let scopes = v8::exchange_scope_owner(shared.current.scope_state.get());
+    let _restore = Restore { outer: CURRENT.with(|c| c.replace(&shared.current)), inner: &shared.current, scopes };
     unsafe { ffi::v8_coroutine_slots_use(shared.current.slots) };
     unsafe { (*shared.co.get()).resume(wake) }
 }

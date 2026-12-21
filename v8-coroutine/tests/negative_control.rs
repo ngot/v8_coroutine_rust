@@ -7,6 +7,13 @@ use std::process::Command;
 
 const CHILD_ENV: &str = "V8_COROUTINE_NEGATIVE_CONTROL_SCENARIO";
 
+/// Scenarios that no longer fail on a shared slot array, with why. On V8 15.2 this one died in
+/// `Isolate::Throw`'s `CHECK(IsOnCentralStack())`, which reads the stack start and reserved
+/// limit slots; on 15.8 the same check passes every time (20 of 20 runs, so not ASLR), and the
+/// other six scenarios, `stack_start_is_per_coroutine` and `reserved_stack_limit_is_per_coroutine`
+/// still cover those slots. It stays a positive scenario (layer 3).
+const WEAK: &[&str] = &["try_catch_and_handles_across_suspend"];
+
 #[test]
 fn scenarios_fail_when_coroutines_share_v8_slots() {
     let mut passed = vec![];
@@ -23,7 +30,7 @@ fn scenarios_fail_when_coroutines_share_v8_slots() {
             .find(|l| l.contains("Check failed") || l.contains("panicked") || l.contains("Fatal error in"))
             .unwrap_or("no message");
         eprintln!("shared slots, {name}: {} ({why})", out.status);
-        if out.status.success() {
+        if out.status.success() && !WEAK.contains(name) {
             passed.push(*name);
         }
     }
