@@ -241,8 +241,9 @@ impl CoroutineStack {
     }
 
     /// Gives the kernel back the pages of the stack that lie more than `keep` bytes below its top,
-    /// which a deep native call may have touched (`MADV_DONTNEED` on Linux: the next touch reads
-    /// zeros and commits a fresh page). Call it on a stack that is idle, such as one going back to a
+    /// which a deep native call may have touched (`MADV_DONTNEED` on Linux, a fresh anonymous
+    /// mapping over them on macOS: either way the next touch reads zeros and commits a fresh
+    /// page). Call it on a stack that is idle, such as one going back to a
     /// pool; the pages a request uses within `keep` stay committed. It first asks the kernel, with one
     /// `mincore` of one page, whether the stack went below that mark, and returns whether it released
     /// pages. Where the system has no such call it does nothing.
@@ -323,15 +324,15 @@ pub fn no_huge_pages(start: usize, len: usize) {
 }
 
 /// Whether the page at `address` has memory behind it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn page_resident(address: usize) -> bool {
-    let mut vec = 0u8;
+    let mut vec = 0;
     // SAFETY: one page of a mapping the caller owns, and a one byte result vector.
     let rc = unsafe { libc::mincore(address as *mut libc::c_void, 1, &mut vec) };
     rc != 0 || vec & 1 == 1
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn page_resident(_address: usize) -> bool {
     false
 }
@@ -356,7 +357,36 @@ fn release_pages(start: usize, len: usize) -> bool {
     unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_DONTNEED) == 0 }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Returns the pages of `[start, start + len)` to the kernel; their contents read as zeros after.
+///
+/// XNU's `madvise` has no `MADV_DONTNEED` that lets go of anonymous pages: `MADV_DONTNEED` and
+/// `MADV_FREE` leave them resident and `MADV_FREE_REUSABLE` only takes them off the footprint.
+/// So map fresh pages over the range, with the protection and flags corosensei's `DefaultStack`
+/// gives the part of a stack above its guard page.
+#[cfg(target_os = "macos")]
+fn release_pages(start: usize, len: usize) -> bool {
+    // SAFETY: the range lies in an idle stack the caller owns, above its guard page and below its
+    // live frames, so replacing the mapping changes nothing that is read again.
+    let mapped = unsafe {
+        libc::mmap(
+            start as *mut libc::c_void,
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_FIXED,
+            -1,
+            0,
+        )
+    };
+    // A failed `MAP_FIXED` may have unmapped the range already: the stack then has a hole, which
+    // a later mapping could fill, so nothing may run on it again.
+    if mapped == libc::MAP_FAILED {
+        eprintln!("v8-coroutine: remapping {len} bytes of a stack failed: {}", std::io::Error::last_os_error());
+        std::process::abort();
+    }
+    true
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn release_pages(_start: usize, _len: usize) -> bool {
     false
 }
@@ -482,7 +512,7 @@ impl<In: 'static, R: 'static> Coroutine<In, R> {
     /// `mincore` of one page), and only a stack that went that deep pays for `madvise`. Returns
     /// whether it released pages. `mincore` reports a swapped-out page as not resident, so a stack
     /// whose deep pages are in swap is not trimmed: harmless, but a limit. Does nothing before the
-    /// first suspend or off Linux.
+    /// first suspend, or where [`CoroutineStack::trim`] does nothing.
     pub fn trim_suspended(&mut self, keep: usize) -> bool {
         let cur = &self.shared.current;
         let sp = cur.sp.get();

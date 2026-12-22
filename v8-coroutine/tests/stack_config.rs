@@ -180,8 +180,22 @@ fn rss_kb(address: usize) -> usize {
     total
 }
 
+/// Resident kilobytes of the 7 MB of stack below `address`, from `mincore`, and of its page.
+#[cfg(target_os = "macos")]
+fn rss_kb(address: usize) -> usize {
+    // SAFETY: reads a system constant.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let top = (address & !(page - 1)) + page;
+    let len = 7 * 1024 * 1024;
+    let mut pages = vec![0; len / page];
+    // SAFETY: the range lies inside a stack mapping of 8 MB, and `pages` has a byte per page.
+    let rc = unsafe { libc::mincore((top - len) as *mut libc::c_void, len, pages.as_mut_ptr()) };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    pages.iter().filter(|&&p| p & 1 == 1).count() * page / 1024
+}
+
 /// Touches `bytes` of the stack below the caller.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[inline(never)]
 fn deep(bytes: usize) -> usize {
     let mut page = [0u8; 4096];
@@ -190,7 +204,7 @@ fn deep(bytes: usize) -> usize {
     if bytes > 4096 { deep(bytes - 4096) + page[0] as usize } else { page[0] as usize }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn trim_returns_the_deep_pages_of_an_idle_stack() {
     common::init("");
@@ -216,7 +230,7 @@ fn trim_returns_the_deep_pages_of_an_idle_stack() {
 
 /// Recurses `pages` frames of a page each, filled with a pattern, suspends at the bottom, and
 /// checks every frame's pattern on the way back.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[inline(never)]
 fn pattern(pages: usize, seed: u8) -> usize {
     let mut page = [seed; 4096];
@@ -231,7 +245,7 @@ fn pattern(pages: usize, seed: u8) -> usize {
     below + 1
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn trim_suspended_keeps_the_live_frames() {
     common::init("");
@@ -253,7 +267,7 @@ fn trim_suspended_keeps_the_live_frames() {
     assert!(rss_kb(at) < 1536, "{} kB", rss_kb(at));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn trim_suspended_skips_a_shallow_stack() {
     common::init("");
@@ -267,7 +281,7 @@ fn trim_suspended_skips_a_shallow_stack() {
 }
 
 /// Cost of `trim_suspended`: `cargo test --release -p v8-coroutine --test stack_config -- --ignored --nocapture cost`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 #[ignore]
 fn trim_suspended_cost() {
@@ -302,5 +316,5 @@ fn trim_suspended_cost() {
         assert!(d.trim_suspended(256 * 1024));
         spent += t.elapsed();
     }
-    eprintln!("after 2 MB of native use (mincore, madvise): {} ns per call", spent.as_nanos() / n as u128);
+    eprintln!("after 2 MB of native use (mincore, release): {} ns per call", spent.as_nanos() / n as u128);
 }
