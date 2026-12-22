@@ -216,3 +216,20 @@ fn optimized_code_stamps_the_turn() {
     let expected: Vec<i64> = (1..=50).flat_map(|turn| [turn, turn]).collect();
     assert_eq!(seen, expected);
 }
+
+/// An async generator's `yield` queues a job too: it carries the owner of the code that resumed
+/// the generator, so a coroutine that waits for the value can run it itself.
+#[test]
+fn an_async_generator_yield_keeps_the_owner() {
+    init();
+    let isolate = &mut v8::Isolate::new(Default::default());
+    isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+    let raw = isolate_ptr(isolate);
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+    unsafe { v8_coroutine_microtask_owner(raw, 7) };
+    run(scope, "(async function* () { yield 1; })().next()");
+    unsafe { v8_coroutine_microtask_owner(raw, 0) };
+    assert_eq!(unsafe { v8_coroutine_microtask_peek(raw) }, 7);
+}
