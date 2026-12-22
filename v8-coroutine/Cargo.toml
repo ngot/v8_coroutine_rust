@@ -15,7 +15,7 @@ publish = false
 [dependencies]
 corosensei = "0.3.4"
 libc = "0.2"
-v8 = { package = "v8-coroutine-sys", path = "../v8-coroutine-sys", version = "0.4.1" }
+v8 = { package = "v8-coroutine-sys", path = "../v8-coroutine-sys", version = "0.4.2" }
 
 # Self-contained: ships on its own, so it takes no workspace lints.
 [lints]
