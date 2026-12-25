@@ -4,9 +4,14 @@
 mod common;
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use v8_coroutine::{IsolateTaskSink, forget_isolate, pump_platform, register_isolate_sink, unregister_isolate_sink};
+use v8_coroutine::{
+    IsolateTaskSink, forget_isolate, next_task_due, pump_platform, register_isolate_sink, set_task_hook,
+    unregister_isolate_sink,
+};
 
 /// Keeps every task it is given, as an embedder's own scheduler would until its thread runs them.
 #[derive(Default)]
@@ -137,6 +142,68 @@ fn an_isolate_registers_once() {
     assert!(register_isolate_sink(key, Arc::new(Collect::default())));
 
     unregister_isolate_sink(key);
+}
+
+fn count_posts(isolate: &v8::Isolate) -> Arc<AtomicUsize> {
+    let posts = Arc::new(AtomicUsize::new(0));
+    let counted = posts.clone();
+    set_task_hook(isolate_ptr(isolate), move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    posts
+}
+
+#[test]
+fn a_hook_hears_of_a_queued_task_and_pump_platform_still_runs_it() {
+    common::init("");
+    let mut isolate = v8::Isolate::new(Default::default());
+    let posts = count_posts(&isolate);
+    let context = collect_garbage_with_a_cleanup_pending(&mut isolate);
+
+    isolate.low_memory_notification();
+
+    assert!(posts.load(Ordering::SeqCst) > 0);
+    assert!(next_task_due(isolate_ptr(&isolate)).is_some_and(|at| at <= Instant::now()));
+
+    pump_platform(&isolate);
+
+    assert_eq!(cleaned(&mut isolate, &context), "1");
+    forget_isolate(&isolate);
+}
+
+#[test]
+fn a_hook_set_after_a_post_is_called_at_once() {
+    common::init("");
+    let mut isolate = v8::Isolate::new(Default::default());
+    let _context = collect_garbage_with_a_cleanup_pending(&mut isolate);
+
+    isolate.low_memory_notification();
+
+    assert_eq!(count_posts(&isolate).load(Ordering::SeqCst), 1);
+    forget_isolate(&isolate);
+}
+
+/// `Atomics.waitAsync` with a timeout is a delayed task: the hook hears of it, and it is due when
+/// the wait times out.
+#[test]
+fn a_delayed_task_is_announced_with_its_due_time() {
+    common::init("");
+    let mut isolate = v8::Isolate::new(Default::default());
+    let posts = count_posts(&isolate);
+    let before = Instant::now();
+    {
+        let scope = std::pin::pin!(v8::HandleScope::new(&mut isolate));
+        let scope = &mut scope.init();
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        eval(scope, "Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); 'waiting'");
+    }
+
+    assert!(posts.load(Ordering::SeqCst) > 0);
+    let due = next_task_due(isolate_ptr(&isolate)).expect("a delayed task");
+    assert!(due >= before + Duration::from_secs(60) && due <= Instant::now() + Duration::from_secs(60));
+    forget_isolate(&isolate);
+    assert_eq!(next_task_due(isolate_ptr(&isolate)), None);
 }
 
 /// A new isolate made where a forgotten one was gets its tasks, whatever the allocator reuses.

@@ -172,7 +172,8 @@ pub fn pump_platform(isolate: &v8::Isolate) {
 }
 
 pub use platform::{
-    IsolateTaskSink, forget_isolate, register_isolate_sink, track_isolate, tracked_isolates, unregister_isolate_sink,
+    IsolateTaskSink, forget_isolate, next_task_due, register_isolate_sink, set_task_hook, track_isolate,
+    tracked_isolates, unregister_isolate_sink,
 };
 
 /// A coroutine's V8 slot table. `Cell` because V8 writes it through a raw pointer.

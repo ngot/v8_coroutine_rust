@@ -10,6 +10,9 @@
 //! - Any other isolate has its tasks kept in a queue that [`pump_platform`](crate::pump_platform)
 //!   runs, as the default platform does.
 //!
+//!   [`set_task_hook`] tells the isolate's owner when to pump, and [`next_task_due`] when the next
+//!   delayed task is due, so it need not poll.
+//!
 //! Background (worker thread) tasks and jobs are not touched: the default platform runs them.
 
 use std::cell::RefCell;
@@ -52,6 +55,14 @@ impl<T> Queue<T> {
         }
     }
 
+    /// When [`Self::pop`] next has a task: `now` for a ready one.
+    fn next_due(&self, now: Instant) -> Option<Instant> {
+        if !self.ready.is_empty() {
+            return Some(now);
+        }
+        self.delayed.keys().next().map(|(at, _)| *at)
+    }
+
     /// The next task to run at `now`: a ready one first, else the earliest delayed one that is due.
     pub(crate) fn pop(&mut self, now: Instant) -> Option<T> {
         if let Some(task) = self.ready.pop_front() {
@@ -70,11 +81,14 @@ struct Slot {
     /// the sink is set, and handed to it then, or sent to it directly.
     queue: Mutex<Queue<v8::Task>>,
     sink: RwLock<Option<Arc<dyn IsolateTaskSink>>>,
+    hook: RwLock<Option<TaskHook>>,
     /// The tasks in `queue`, readable without its lock: an idle pump costs one load.
     pending: AtomicUsize,
     /// Set when the isolate is forgotten, for the cached `Arc` a thread may still hold.
     dead: AtomicBool,
 }
+
+type TaskHook = Arc<dyn Fn() + Send + Sync>;
 
 type Slots = RwLock<HashMap<usize, Arc<Slot>>>;
 
@@ -132,7 +146,8 @@ fn remove(key: usize) {
         let queue = std::mem::take(&mut *locked(&slot.queue));
         slot.pending.store(0, Ordering::Release);
         let sink = write(&slot.sink).take();
-        drop((queue, sink));
+        let hook = write(&slot.hook).take();
+        drop((queue, sink, hook));
     }
 }
 
@@ -175,6 +190,40 @@ pub fn register_isolate_sink(isolate: *mut c_void, sink: Arc<dyn IsolateTaskSink
 /// Stops sending `isolate`'s tasks to its sink and drops what was queued for it.
 pub fn unregister_isolate_sink(isolate: *mut c_void) {
     remove(isolate as usize);
+}
+
+/// Calls `hook` each time a task is queued for `isolate`'s [`pump_platform`](crate::pump_platform),
+/// delayed ones included, and at once if some already are. It replaces an earlier hook, and goes
+/// with the isolate; set it after [`track_isolate`]. An isolate with a sink has no queue, so its
+/// hook is never called.
+///
+/// It is called from any thread, V8's background threads and ones inside V8 among them, so it
+/// must only wake the isolate's thread: it must not call V8 or block on that thread.
+pub fn set_task_hook(isolate: *mut c_void, hook: impl Fn() + Send + Sync + 'static) {
+    let slot = slot_of(isolate as usize, true).expect("created");
+    if slot.dead.load(Ordering::Acquire) {
+        return;
+    }
+    let hook: TaskHook = Arc::new(hook);
+    let waiting = {
+        // A post holds this lock while it queues, so it either sees the hook or is counted here.
+        let _queue = locked(&slot.queue);
+        *write(&slot.hook) = Some(hook.clone());
+        slot.pending.load(Ordering::Acquire) > 0
+    };
+    if waiting {
+        hook();
+    }
+}
+
+/// When [`pump_platform`](crate::pump_platform) next has a task to run for `isolate`: now or
+/// earlier for one that is ready, later for a delayed one, `None` with nothing queued.
+pub fn next_task_due(isolate: *mut c_void) -> Option<Instant> {
+    let slot = slot_of(isolate as usize, false)?;
+    if slot.pending.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    locked(&slot.queue).next_due(Instant::now())
 }
 
 /// Drops the tasks queued for `isolate`. [`track_isolate`] does this when the isolate is
@@ -239,18 +288,20 @@ fn post(isolate: *mut c_void, task: v8::Task, delay: f64, non_nestable: bool) {
     if slot.dead.load(Ordering::Acquire) {
         return;
     }
-    let sink = {
-        let mut queue = locked(&slot.queue);
-        match read(&slot.sink).clone() {
-            Some(sink) => sink,
-            None => {
-                queue.push(task, delay, Instant::now());
-                slot.pending.fetch_add(1, Ordering::AcqRel);
-                return;
-            }
-        }
-    };
-    sink.post(task, delay, non_nestable);
+    let mut queue = locked(&slot.queue);
+    let sink = read(&slot.sink).clone();
+    if let Some(sink) = sink {
+        drop(queue);
+        sink.post(task, delay, non_nestable);
+        return;
+    }
+    queue.push(task, delay, Instant::now());
+    slot.pending.fetch_add(1, Ordering::AcqRel);
+    let hook = read(&slot.hook).clone();
+    drop(queue);
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 /// The platform `init` starts: a default platform whose foreground tasks come here.
