@@ -642,7 +642,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "v8"
 version = "158.1.0"
-source = "git+https://github.com/ngot/rusty_v8?tag=v158.1.0-coroutine.3-crate#88811fbb9c2e8c12d9f05105df36f9bd71904697"
+source = "git+https://github.com/ngot/rusty_v8?tag=v158.1.0-coroutine.4-crate#6b60e02998a8045d0c1577c6f42cde80c079e867"
 dependencies = [
  "bindgen",
  "bitflags",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "v8-coroutine"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "corosensei",
  "libc",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "v8-coroutine-sys"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "v8",
 ]
