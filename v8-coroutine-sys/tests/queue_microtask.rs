@@ -71,3 +71,23 @@ fn a_snapshot_keeps_the_function() {
     let scope = &mut v8::ContextScope::new(scope, context);
     check(scope);
 }
+
+/// Optimised code calls the builtin directly, which V8 allows only for an enabled one.
+#[test]
+fn a_hot_caller_runs_optimised() {
+    init();
+    let isolate = &mut v8::Isolate::new(Default::default());
+    isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+    install(scope);
+    run(
+        scope,
+        "globalThis.n = 1000000;
+         const step = () => { if (--n > 0) queue(step); };
+         queue(step);",
+    );
+    scope.perform_microtask_checkpoint();
+    assert_eq!(run(scope, "String(n)").to_rust_string_lossy(scope), "0");
+}
