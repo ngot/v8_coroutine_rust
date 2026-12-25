@@ -10,6 +10,7 @@
 //! The crate never schedules anything: the caller decides which coroutine resumes next.
 
 mod platform;
+mod slots;
 
 use std::any::TypeId;
 use std::cell::{Cell, UnsafeCell};
@@ -21,6 +22,8 @@ use std::rc::Rc;
 use corosensei::stack::{DefaultStack, Stack};
 use corosensei::{Coroutine as RawCoroutine, CoroutineResult, Yielder};
 use v8::coroutine_local as ffi;
+
+use slots::Slots;
 
 /// Coroutine stack size. Reserved address space; only touched pages are committed.
 pub const STACK_SIZE: usize = 512 * 1024;
@@ -176,13 +179,6 @@ pub use platform::{
     tracked_isolates, unregister_isolate_sink,
 };
 
-/// A coroutine's V8 slot table. `Cell` because V8 writes it through a raw pointer.
-type Slots = Rc<[Cell<usize>]>;
-
-fn slots_ptr(slots: &Slots) -> *mut usize {
-    slots.as_ptr() as *mut usize
-}
-
 /// Reserved size of the [`on_native_stack`] stack; only touched pages are committed.
 const NATIVE_STACK_SIZE: usize = 8 * 1024 * 1024;
 
@@ -230,10 +226,10 @@ impl CoroutineStack {
             .or_else(|_| DefaultStack::new(config.js_budget + STACK_MARGIN))
             .expect("allocate coroutine stack");
         no_huge_pages(stack.limit().get(), stack.base().get() - stack.limit().get());
-        let slots: Slots = (0..unsafe { ffi::v8_coroutine_slot_count() }).map(|_| Cell::new(0)).collect();
+        let slots = Slots::take();
         unsafe {
             ffi::v8_coroutine_slots_init(
-                slots_ptr(&slots),
+                slots.as_ptr(),
                 stack.base().get() as *mut c_void,
                 stack.limit().get() as *mut c_void,
             )
@@ -269,7 +265,7 @@ impl CoroutineStack {
     /// is what an unpatched V8 does to every coroutine on one OS thread.
     #[doc(hidden)]
     pub fn share_slots_with(&mut self, other: &CoroutineStack) {
-        self.slots = other.slots.clone();
+        self.slots = other.slots.share();
     }
 }
 
@@ -421,7 +417,7 @@ impl<In: 'static, R: 'static> Coroutine<In, R> {
         isolate: Rc<v8::SharedIsolate>,
         f: impl FnOnce(&mut v8::Locker, In) -> R + 'static,
     ) -> Self {
-        let slots = slots_ptr(&stack.slots);
+        let slots = stack.slots.as_ptr();
         let bounds = (stack.stack.limit().get(), stack.stack.base().get());
         // One page more than the budget, the page the old `limit() + STACK_MARGIN` also counted (the guard
         // page's slot), so a default stack keeps its old address; never inside the margin.
