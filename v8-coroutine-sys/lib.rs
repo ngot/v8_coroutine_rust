@@ -16,6 +16,8 @@ pub mod coroutine_local {
         pub fn v8_coroutine_slot_count() -> usize;
         pub fn v8_coroutine_slots_init(slots: *mut usize, stack_start: *mut c_void, stack_limit: *mut c_void);
         pub fn v8_coroutine_slots_use(slots: *mut usize);
+        /// `queue_microtask_function`'s export: a `Local<Function>`'s pointer.
+        pub fn v8_coroutine_queue_microtask_function(isolate: *mut c_void) -> *mut c_void;
         /// Jobs in the isolate's default microtask queue.
         pub fn v8_coroutine_microtask_count(isolate: *mut c_void) -> usize;
         /// The owner of the default queue's first job (0 for none), or -1 when it is empty.
@@ -39,6 +41,20 @@ pub mod coroutine_local {
         /// The turn that queued the default queue's first job, or -1 when it is empty.
         pub fn v8_coroutine_microtask_peek_turn(isolate: *mut c_void) -> i64;
         pub fn v8_coroutine_microtask_data(isolate: *mut c_void, queue: *mut c_void) -> *mut c_void;
+    }
+
+    /// V8's `queueMicrotask` builtin as a new function of the current context. V8 installs it
+    /// only under `--enable-queue-microtask`, and never into a context it serializes; this one
+    /// can be made while building a snapshot. It queues into its context's queue, and throws a
+    /// TypeError for an argument that is not callable.
+    pub fn queue_microtask_function<'s>(
+        scope: &mut rusty_v8::PinScope<'s, '_>,
+    ) -> Option<rusty_v8::Local<'s, rusty_v8::Function>> {
+        let isolate: &rusty_v8::Isolate = scope;
+        let handle = unsafe { v8_coroutine_queue_microtask_function(isolate_ptr(isolate)) };
+        // A `Local` is one pointer to its handle slot, which the export returns.
+        (!handle.is_null())
+            .then(|| unsafe { std::mem::transmute::<*mut c_void, rusty_v8::Local<'s, rusty_v8::Function>>(handle) })
     }
 
     /// The slot a `Global` wraps, which `v8_coroutine_microtask_owner_slot` takes. It stays valid
