@@ -251,6 +251,13 @@ fn batch(jobs: &str, turns: &[u32], max: usize, promise: Option<&str>) -> String
         .unwrap();
     let name = v8::String::new(scope, "stop").unwrap();
     context.global(scope).set(scope, name.into(), stop.into());
+    let terminate =
+        v8::Function::new(scope, |scope: &mut v8::PinScope, _: v8::FunctionCallbackArguments, _: v8::ReturnValue| {
+            scope.terminate_execution();
+        })
+        .unwrap();
+    let name = v8::String::new(scope, "terminate").unwrap();
+    context.global(scope).set(scope, name.into(), terminate.into());
     // `data(n)`: the jobs queued from now on carry `n`.
     let data = v8::Function::new(
         scope,
@@ -273,6 +280,7 @@ fn batch(jobs: &str, turns: &[u32], max: usize, promise: Option<&str>) -> String
     assert!(unsafe { v8_coroutine_microtask_take(raw, queue_ptr(&queue), &mut owner) } > 0);
     let promise = promise.map(|_| v8::Local::<v8::Promise>::try_from(settled).unwrap());
     microtask_checkpoint_batch(scope, &queue, turns[0], max, promise);
+    scope.cancel_terminate_execution();
     let ran = run(scope, "log.join('')").to_rust_string_lossy(scope);
     // Whatever the batch left is still in the default queue, in order.
     scope.perform_microtask_checkpoint();
@@ -305,6 +313,14 @@ fn a_batch_ends_at_other_continuation_data() {
 #[test]
 fn a_batch_ends_when_a_job_stops_it() {
     let jobs = "job(() => log.push('a'))\njob(() => { stop(); log.push('b') })\njob(() => log.push('c'))";
+    assert_eq!(batch(jobs, &[1], 8, None), "ab");
+}
+
+/// A terminating isolate takes no job out of the default queue: it is still there to run once the
+/// termination is cancelled.
+#[test]
+fn a_batch_ends_when_execution_is_terminating() {
+    let jobs = "job(() => log.push('a'))\njob(() => { log.push('b'); terminate() })\njob(() => log.push('c'))";
     assert_eq!(batch(jobs, &[1], 8, None), "ab");
 }
 
