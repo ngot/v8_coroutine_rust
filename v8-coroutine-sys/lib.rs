@@ -39,6 +39,19 @@ pub mod coroutine_local {
         /// The turn that queued the default queue's first job, or -1 when it is empty.
         pub fn v8_coroutine_microtask_peek_turn(isolate: *mut c_void) -> i64;
         pub fn v8_coroutine_microtask_data(isolate: *mut c_void, queue: *mut c_void) -> *mut c_void;
+        /// Lets the one job `queue` holds be followed, in the same checkpoint, by up to `max` further
+        /// default-queue jobs of turn `turn` with the same continuation preserved embedder data.
+        /// The batch also ends at `v8_coroutine_microtask_stop` and, when `promise` (what a
+        /// `Local<Promise>` points at) is not null, once that promise settled.
+        pub fn v8_coroutine_microtask_batch(
+            isolate: *mut c_void,
+            queue: *mut c_void,
+            turn: u32,
+            max: isize,
+            promise: *const c_void,
+        );
+        /// Ends every batch: the running checkpoint takes no further job.
+        pub fn v8_coroutine_microtask_stop(isolate: *mut c_void);
     }
 
     /// The slot a `Global` wraps, which `v8_coroutine_microtask_owner_slot` takes. It stays valid
@@ -62,6 +75,24 @@ pub mod coroutine_local {
         // A `Local` is one pointer to its handle slot, which the export returns.
         (!handle.is_null())
             .then(|| unsafe { std::mem::transmute::<*mut c_void, rusty_v8::Local<'s, rusty_v8::Value>>(handle) })
+    }
+
+    /// Runs the one job `queue` holds and, in the same checkpoint, up to `max` further
+    /// default-queue jobs of turn `turn` with the same continuation preserved embedder data, so a
+    /// chain of jobs pays for one checkpoint. No further job is taken once `until` settled, or once
+    /// a job or its embedder calls `v8_coroutine_microtask_stop`, which it must do before the
+    /// thread leaves the job (suspends or switches coroutines). `queue` must belong to `isolate`.
+    pub fn microtask_checkpoint_batch(
+        isolate: &mut rusty_v8::Isolate,
+        queue: &rusty_v8::MicrotaskQueue,
+        turn: u32,
+        max: usize,
+        until: Option<rusty_v8::Local<rusty_v8::Promise>>,
+    ) {
+        let until = until.as_deref().map_or(std::ptr::null(), |promise| std::ptr::from_ref(promise).cast());
+        let max = isize::try_from(max).unwrap_or(isize::MAX);
+        unsafe { v8_coroutine_microtask_batch(isolate_ptr(isolate), queue_ptr(queue), turn, max, until) };
+        queue.perform_checkpoint(isolate);
     }
 
     /// The `v8::Isolate*` the microtask exports take.

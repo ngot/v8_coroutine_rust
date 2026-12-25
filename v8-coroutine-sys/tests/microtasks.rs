@@ -13,7 +13,7 @@ fn init() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         let platform = v8::new_default_platform(0, false).make_shared();
-        v8::V8::set_flags_from_string("--allow-natives-syntax");
+        v8::V8::set_flags_from_string("--allow-natives-syntax --expose-gc");
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
     });
@@ -232,4 +232,93 @@ fn an_async_generator_yield_keeps_the_owner() {
     run(scope, "(async function* () { yield 1; })().next()");
     unsafe { v8_coroutine_microtask_owner(raw, 0) };
     assert_eq!(unsafe { v8_coroutine_microtask_peek(raw) }, 7);
+}
+
+/// Queues `jobs`, moves the first into a queue of its own, opens a batch there and returns what
+/// ran in its one checkpoint. The rest of the default queue is run and dropped from the log.
+fn batch(jobs: &str, turns: &[u32], max: usize, promise: Option<&str>) -> String {
+    init();
+    let isolate = &mut v8::Isolate::new(Default::default());
+    isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+    let raw = isolate_ptr(isolate);
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let stop =
+        v8::Function::new(scope, |scope: &mut v8::PinScope, _: v8::FunctionCallbackArguments, _: v8::ReturnValue| {
+            unsafe { v8_coroutine_microtask_stop(isolate_ptr(scope)) };
+        })
+        .unwrap();
+    let name = v8::String::new(scope, "stop").unwrap();
+    context.global(scope).set(scope, name.into(), stop.into());
+    // `data(n)`: the jobs queued from now on carry `n`.
+    let data = v8::Function::new(
+        scope,
+        |scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _: v8::ReturnValue| {
+            scope.set_continuation_preserved_embedder_data(args.get(0));
+        },
+    )
+    .unwrap();
+    let name = v8::String::new(scope, "data").unwrap();
+    context.global(scope).set(scope, name.into(), data.into());
+    run(scope, "globalThis.log = []; globalThis.job = (x) => Promise.resolve().then(x)");
+    let settled = run(scope, "globalThis.done = Promise.withResolvers(); done.promise");
+    // One job per line, each queued in its turn.
+    for (line, &turn) in jobs.lines().zip(turns.iter().cycle()) {
+        unsafe { v8_coroutine_microtask_turn(raw, turn) };
+        run(scope, line);
+    }
+    let queue = v8::MicrotaskQueue::new(scope, v8::MicrotasksPolicy::Explicit);
+    let mut owner = -1;
+    assert!(unsafe { v8_coroutine_microtask_take(raw, queue_ptr(&queue), &mut owner) } > 0);
+    let promise = promise.map(|_| v8::Local::<v8::Promise>::try_from(settled).unwrap());
+    microtask_checkpoint_batch(scope, &queue, turns[0], max, promise);
+    let ran = run(scope, "log.join('')").to_rust_string_lossy(scope);
+    // Whatever the batch left is still in the default queue, in order.
+    scope.perform_microtask_checkpoint();
+    let all = run(scope, "log.join('')").to_rust_string_lossy(scope);
+    assert!(all.starts_with(&ran), "{all} lost the order of {ran}");
+    ran
+}
+
+const THREE: &str = "job(() => log.push('a'))\njob(() => log.push('b'))\njob(() => log.push('c'))";
+
+#[test]
+fn a_batch_takes_the_next_jobs_up_to_max() {
+    assert_eq!(batch(THREE, &[1], 8, None), "abc");
+    assert_eq!(batch(THREE, &[1], 1, None), "ab");
+    assert_eq!(batch(THREE, &[1], 0, None), "a");
+}
+
+#[test]
+fn a_batch_ends_at_another_turn() {
+    assert_eq!(batch(THREE, &[1, 1, 2], 8, None), "ab");
+}
+
+#[test]
+fn a_batch_ends_at_other_continuation_data() {
+    let job = |(name, data): (&str, u32)| format!("data({data}); job(() => log.push('{name}'))");
+    let jobs = [("a", 1), ("b", 1), ("c", 2)].map(job).join("\n");
+    assert_eq!(batch(&jobs, &[1], 8, None), "ab");
+}
+
+#[test]
+fn a_batch_ends_when_a_job_stops_it() {
+    let jobs = "job(() => log.push('a'))\njob(() => { stop(); log.push('b') })\njob(() => log.push('c'))";
+    assert_eq!(batch(jobs, &[1], 8, None), "ab");
+}
+
+#[test]
+fn a_batch_ends_when_the_promise_settles() {
+    let jobs = "job(() => log.push('a'))\njob(() => { done.resolve(); log.push('b') })\njob(() => log.push('c'))";
+    assert_eq!(batch(jobs, &[1], 8, Some("done")), "ab");
+    assert_eq!(batch(jobs, &[1], 8, None), "abc");
+}
+
+/// A batch's continuation data and promise are GC roots while it runs, and a batched job sees the
+/// data it was queued with.
+#[test]
+fn a_batch_survives_a_collection() {
+    let jobs = "job(() => { gc(); log.push('a') })\njob(() => { gc(); log.push('b') })\njob(() => log.push('c'))";
+    assert_eq!(batch(jobs, &[1], 8, Some("done")), "abc");
 }
