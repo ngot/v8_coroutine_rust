@@ -1,5 +1,7 @@
 //! Layer 1: `queue_microtask_function` is V8's `queueMicrotask` builtin, and survives a snapshot.
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use v8_coroutine_sys as v8;
 use v8_coroutine_sys::coroutine_local::queue_microtask_function;
 
@@ -9,13 +11,17 @@ fn run<'s>(scope: &mut v8::PinScope<'s, '_>, code: &str) -> v8::Local<'s, v8::Va
 }
 
 /// V8 initializes once per process; the tests of this file share it.
-fn init() {
+/// Each holds the returned lock while it runs, as V8 does not allow a snapshot creator while other
+/// threads create isolates.
+fn init() -> MutexGuard<'static, ()> {
     static INIT: std::sync::Once = std::sync::Once::new();
+    static LOCK: Mutex<()> = Mutex::new(());
     INIT.call_once(|| {
         let platform = v8::new_default_platform(0, false).make_shared();
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
     });
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn install(scope: &mut v8::PinScope) {
@@ -41,7 +47,7 @@ fn check(scope: &mut v8::PinScope) {
 
 #[test]
 fn jobs_run_in_the_order_of_promise_jobs() {
-    init();
+    let _lock = init();
     let isolate = &mut v8::Isolate::new(Default::default());
     isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
     v8::scope!(let scope, isolate);
@@ -53,7 +59,7 @@ fn jobs_run_in_the_order_of_promise_jobs() {
 
 #[test]
 fn a_snapshot_keeps_the_function() {
-    init();
+    let _lock = init();
     let mut creator = v8::Isolate::snapshot_creator(None, None);
     {
         v8::scope!(let scope, &mut creator);
@@ -75,7 +81,7 @@ fn a_snapshot_keeps_the_function() {
 /// Optimised code calls the builtin directly, which V8 allows only for an enabled one.
 #[test]
 fn a_hot_caller_runs_optimised() {
-    init();
+    let _lock = init();
     let isolate = &mut v8::Isolate::new(Default::default());
     isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
     v8::scope!(let scope, isolate);
