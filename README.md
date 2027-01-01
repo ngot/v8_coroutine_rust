@@ -20,15 +20,15 @@ Depend on a release tag of this repository, and name the matching V8 release in 
 ```toml
 # Cargo.toml
 [dependencies]
-v8 = { package = "v8-coroutine-sys", git = "https://github.com/ngot/v8_coroutine_rust", tag = "v0.4.8" }
-v8-coroutine = { git = "https://github.com/ngot/v8_coroutine_rust", tag = "v0.4.8" }
+v8 = { package = "v8-coroutine-sys", git = "https://github.com/ngot/v8_coroutine_rust", tag = "v0.4.9" }
+v8-coroutine = { git = "https://github.com/ngot/v8_coroutine_rust", tag = "v0.4.9" }
 ```
 
 ```toml
 # .cargo/config.toml
 [env]
 RUSTY_V8_MIRROR = "https://github.com/ngot/rusty_v8/releases/download"
-RUSTY_V8_MIRROR_TAG = "v158.1.0-coroutine.8"
+RUSTY_V8_MIRROR_TAG = "v158.1.0-coroutine.9"
 ```
 
 rusty_v8's build script then downloads the patched archive for your target on the first build.
@@ -39,6 +39,7 @@ Released targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarc
 
 | This repo | rusty_v8  | V8 release             | Patch version |
 | --------- | --------- | ---------------------- | ------------- |
+| `v0.4.9`  | `158.1.0` | `v158.1.0-coroutine.9` | 34            |
 | `v0.4.8`  | `158.1.0` | `v158.1.0-coroutine.8` | 34            |
 | `v0.4.7`  | `158.1.0` | `v158.1.0-coroutine.7` | 33            |
 | `v0.4.6`  | `158.1.0` | `v158.1.0-coroutine.6` | 33            |
